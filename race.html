@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zoom Zoom Racers</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1030; overflow: hidden; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #help { position: fixed; bottom: 8px; right: 12px; font-size: 13px; opacity: .55; text-shadow: 0 1px 2px #000; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="help">F = fullscreen · M = music · Space = start · H = game menu · no camera? ←/→ steer, ↑ run, J jump</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// =================== setup ===================
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+let W = 0, H = 0, S = 1;
+function resize() { W = canvas.width = innerWidth * devicePixelRatio; H = canvas.height = innerHeight * devicePixelRatio; S = H / 1080; }
+addEventListener("resize", resize); resize();
+
+let status = "Loading the body tracker…";
+let landmarker = null;
+(async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream; await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task", delegate: "GPU" },
+      runningMode: "VIDEO", numPoses: 2, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    status = "";
+  } catch (e) { status = "Couldn't start the camera: " + e.message; console.error(e); }
+})();
+
+// =================== sound ===================
+let AC = null, master, musicGain, musicOn = true;
+function audio() {
+  if (!AC) {
+    AC = new AudioContext();
+    master = AC.createGain(); master.gain.value = 0.8; master.connect(AC.destination);
+    musicGain = AC.createGain(); musicGain.gain.value = 0.14; musicGain.connect(master);
+    startMusic();
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function tone(f, dur, type = "sine", vol = 0.3, slide = null, when = 0, dest = master) {
+  if (!AC) return;
+  const t = AC.currentTime + when, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol = 0.3, lp = 3000) {
+  if (!AC) return;
+  const b = AC.createBuffer(1, AC.sampleRate * dur, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2;
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = "lowpass"; f.frequency.value = lp; s.buffer = b; g.gain.value = vol;
+  s.connect(f); f.connect(g); g.connect(master); s.start();
+}
+const sfx = {
+  coin: () => { tone(988, 0.08, "square", 0.12); tone(1319, 0.25, "square", 0.12, null, 0.07); },
+  star: () => [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.22, "square", 0.1, null, i * 0.06)),
+  bonk: () => { tone(200, 0.35, "triangle", 0.5, 70); noise(0.2, 0.3, 1200); },
+  splash: () => noise(0.5, 0.5, 1800),
+  jump: () => tone(300, 0.35, "sine", 0.4, 900),
+  land: () => noise(0.12, 0.25, 600),
+  beep: (hi) => tone(hi ? 1046 : 523, hi ? 0.6 : 0.25, "square", 0.18),
+  fanfare: () => [523, 659, 784, 1047, 784, 1047].forEach((f, i) => tone(f, 0.35, "square", 0.14, null, i * 0.13)),
+};
+function startMusic() {
+  const step = 60 / 140 / 2;
+  const bass = [110, 110, 165, 165, 147, 147, 165, 196];
+  const mel = [440, 0, 523, 659, 0, 523, 587, 659, 784, 0, 659, 0, 587, 523, 494, 0];
+  let n = 0, next = AC.currentTime + 0.1;
+  setInterval(() => {
+    while (next < AC.currentTime + 0.3) {
+      if (musicOn) {
+        const w = next - AC.currentTime;
+        if (n % 2 === 0) tone(bass[(n / 2) % 8], step * 1.6, "triangle", 0.5, null, w, musicGain);
+        const m = mel[n % 16]; if (m) tone(m, step * 0.8, "square", 0.12, null, w, musicGain);
+      }
+      next += step; n++;
+    }
+  }, 50);
+}
+// one engine hum per car
+function makeEngine() {
+  const o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+  o.type = "sawtooth"; f.type = "lowpass"; f.frequency.value = 500; g.gain.value = 0;
+  o.connect(f); f.connect(g); g.connect(master); o.start();
+  return { o, g };
+}
+
+// =================== body tracking ===================
+// Each kid controls a car:
+//   steer  = lean your body left/right, or turn an imaginary steering wheel with your hands
+//   speed  = run on the spot (knees up!)
+//   jump   = jump for real -> the car hops over puddles and cones
+const LM = { nose: 0, lSh: 11, rSh: 12, lWr: 15, rWr: 16, lHip: 23, rHip: 24, lKn: 25, rKn: 26, lAn: 27, rAn: 28 };
+let poses = [];      // this frame's raw poses (video pixel coords, mirrored)
+let ctrl = [];       // per-pose control readings
+const trackers = []; // smoothed state per slot (left kid / right kid)
+let lastVideoTime = -1;
+
+function mirrored(lms) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  return lms.map(l => ({ x: (1 - l.x) * vw, y: l.y * vh, v: l.visibility ?? 1 }));
+}
+function track(now, dt) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  poses = (res.landmarks || []).map(mirrored).sort((a, b) => a[0].x - b[0].x); // left-to-right on screen
+  ctrl = poses.map((p, i) => readControls(p, i, dt));
+}
+function readControls(p, slot, dt) {
+  const t = trackers[slot] ||= { baseY: null, lastKnee: null, energy: 0, steer: 0 };
+  const L = p[LM.lSh].x < p[LM.rSh].x ? [LM.lSh, LM.rSh] : [LM.rSh, LM.lSh]; // screen-left/right shoulder
+  const sl = p[L[0]], sr = p[L[1]];
+  const sw = Math.max(20, Math.hypot(sr.x - sl.x, sr.y - sl.y)); // shoulder width = our size unit
+  const sm = { x: (sl.x + sr.x) / 2, y: (sl.y + sr.y) / 2 };
+  const hm = { x: (p[LM.lHip].x + p[LM.rHip].x) / 2, y: (p[LM.lHip].y + p[LM.rHip].y) / 2 };
+
+  // lean: torso angle + shoulder tilt
+  const lean = Math.atan2(sm.x - hm.x, hm.y - sm.y);
+  const tilt = Math.atan2(sr.y - sl.y, sr.x - sl.x);
+  let steer = lean / 0.28 + tilt / 0.45;
+  // steering wheel: both hands up in front, tilt them like a wheel
+  const wa = p[LM.lWr].x < p[LM.rWr].x ? p[LM.lWr] : p[LM.rWr], wb = wa === p[LM.lWr] ? p[LM.rWr] : p[LM.lWr];
+  const handsUp = wa.v > 0.5 && wb.v > 0.5 && wa.y < hm.y && wb.y < hm.y && (wb.x - wa.x) > sw * 0.5;
+  if (handsUp) steer += Math.atan2(wb.y - wa.y, wb.x - wa.x) / 0.55;
+  steer = Math.max(-1, Math.min(1, steer));
+  if (Math.abs(steer) < 0.12) steer = 0; // dead zone so standing still drives straight
+  t.steer += (steer - t.steer) * Math.min(1, dt * 10);
+
+  // running on the spot: how fast the knees move up and down
+  const knee = [p[LM.lKn].y, p[LM.rKn].y, p[LM.lAn].y, p[LM.rAn].y];
+  if (t.lastKnee && dt > 0) {
+    let m = 0; for (let k = 0; k < 4; k++) m += Math.abs(knee[k] - t.lastKnee[k]);
+    const e = m / sw / dt; // shoulder-widths per second
+    t.energy += (e - t.energy) * Math.min(1, dt * 4);
+  }
+  t.lastKnee = knee;
+
+  // jump: shoulders rise quickly above their slow-moving average
+  if (t.baseY == null) t.baseY = sm.y;
+  const rise = (t.baseY - sm.y) / sw;
+  t.baseY += (sm.y - t.baseY) * Math.min(1, dt * 1.5);
+  const jump = rise > 0.3;
+
+  const bothHandsOverHead = p[LM.lWr].y < p[LM.nose].y && p[LM.rWr].y < p[LM.nose].y;
+  return { steer: t.steer, run: Math.min(1, t.energy / 6), jump, bothHandsOverHead, cx: sm.x };
+}
+
+// keyboard fallback (for grown-ups testing without the camera)
+const keys = {};
+addEventListener("keydown", e => {
+  keys[e.key] = true; audio();
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === "m" || e.key === "M") musicOn = !musicOn;
+  if (e.key === "h" || e.key === "H") location.href = "index.html";
+  if (e.key === " " && (game.state === "menu" || game.state === "over")) startRace();
+});
+addEventListener("keyup", e => { keys[e.key] = false; });
+addEventListener("pointerdown", audio);
+
+// =================== game state ===================
+const TRACK_LEN = 700;   // world units; ~60-75 seconds of racing
+const BASE_SPEED = 6, MAX_SPEED = 15;
+const CAR_COLORS = ["#ff4d4d", "#4dabf7"], CAR_NAMES = ["Red car", "Blue car"];
+const game = { state: "menu", cars: [], objs: [], scenery: [], popups: [], particles: [], countdown: 0, raise: 0, finishOrder: [], overTimer: 0, t: 0, cam: 0 };
+
+function buildTrack() {
+  const objs = [];
+  for (let T = 35; T < TRACK_LEN - 25; T += 7 + Math.random() * 6) {
+    const r = Math.random(), x = (Math.random() * 2 - 1) * 1.1;
+    if (r < 0.45) { // a line of coins, sometimes curving
+      const dx = (Math.random() - 0.5) * 0.15;
+      for (let k = 0; k < 5; k++) objs.push({ type: "coin", T: T + k * 1.2, x: Math.max(-1.2, Math.min(1.2, x + dx * k)) });
+    } else if (r < 0.68) objs.push({ type: "cone", T, x });
+    else if (r < 0.9) objs.push({ type: "puddle", T, x });
+    else objs.push({ type: "star", T, x });
+  }
+  game.objs = objs;
+  game.scenery = [];
+  for (let T = 0; T < TRACK_LEN + 80; T += 3 + Math.random() * 3) {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    game.scenery.push({ T, x: side * (2.2 + Math.random() * 1.5), e: ["🌳", "🌲", "🌳", "🌻", "🏠", "🐄"][Math.floor(Math.random() * 6)] });
+  }
+}
+function startRace() {
+  audio();
+  const n = Math.max(1, Math.min(2, poses.length));
+  game.cars = [];
+  for (let i = 0; i < n; i++) {
+    game.cars.push({ i, x: n === 1 ? 0 : (i === 0 ? -0.65 : 0.65), dist: 0, speed: 0, coins: 0, jz: 0, jv: 0, slow: 0, spin: 0, finished: false, place: 0, engine: AC ? makeEngine() : null, run: 0 });
+  }
+  buildTrack();
+  game.finishOrder = []; game.popups = []; game.particles = []; game.overTimer = 0; game.cam = -2.2; game.t = 0;
+  game.state = "countdown"; game.countdown = 3.99;
+}
+function popup(x, y, text, color = "#fff", size = 70) { game.popups.push({ x, y, text, color, size, life: 1.2 }); }
+function burst(x, y, color, n = 20, spd = 500) {
+  for (let i = 0; i < n; i++) { const a = Math.random() * 6.28, s = (0.3 + Math.random()) * spd * S; game.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 200 * S, life: 1, color }); }
+}
+
+// which pose drives which car: left kid -> left car, right kid -> right car
+function controlFor(carIdx) {
+  const n = game.cars.length;
+  if (ctrl.length === 0) return null;
+  if (n === 1) return ctrl.reduce((a, b) => (b.run > a.run ? b : a)); // whoever is playing
+  if (ctrl.length >= 2) return ctrl[carIdx];
+  const vw = video.videoWidth || 1280;
+  const mine = (ctrl[0].cx < vw / 2) === (carIdx === 0);
+  return mine ? ctrl[0] : null;
+}
+
+// =================== update ===================
+function update(dt) {
+  game.t += dt;
+  for (const p of game.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 1200 * S * dt; p.life -= dt * 1.3; }
+  game.particles = game.particles.filter(p => p.life > 0);
+  for (const p of game.popups) { p.y -= 90 * S * dt; p.life -= dt; }
+  game.popups = game.popups.filter(p => p.life > 0);
+
+  if (game.state === "menu" || game.state === "over") {
+    const up = ctrl.some(c => c.bothHandsOverHead);
+    game.raise = up ? game.raise + dt : Math.max(0, game.raise - dt * 2);
+    if (game.raise > 1.2) { game.raise = 0; startRace(); }
+    for (const c of game.cars) if (c.engine) c.engine.g.gain.setTargetAtTime(0, AC.currentTime, 0.2);
+    if (game.state === "over") game.cam += 3 * dt; // keep cruising on the results screen
+    return;
+  }
+  if (game.state === "countdown") {
+    const before = Math.ceil(game.countdown);
+    game.countdown -= dt;
+    const now = Math.ceil(game.countdown);
+    if (now !== before) sfx.beep(now === 0);
+    if (game.countdown <= 0) game.state = "race";
+    // let them warm up: show run meters during countdown
+    game.cars.forEach((c, i) => { const k = controlFor(i); c.run = k ? k.run : 0; });
+    return;
+  }
+
+  // ---- race ----
+  const leader = Math.max(...game.cars.map(c => c.dist));
+  for (const c of game.cars) {
+    const k = controlFor(c.i);
+    let steer = k ? k.steer : 0, run = k ? k.run : 0, jump = k ? k.jump : false;
+    if (c.i === 0) { // keyboard fallback for car 1
+      if (keys.ArrowLeft) steer = -1; if (keys.ArrowRight) steer = 1;
+      if (keys.ArrowUp) run = 1; if (keys.j || keys.J) jump = true;
+    }
+    c.run = run;
+    // speed: always rolling a bit, run to go faster, catch-up boost for whoever is behind
+    const catchUp = Math.min(4, (leader - c.dist) * 0.25);
+    let target = c.finished ? 3 : BASE_SPEED + (MAX_SPEED - BASE_SPEED) * run + catchUp;
+    if (c.slow > 0) { target *= 0.35; c.slow -= dt; }
+    c.speed += (target - c.speed) * Math.min(1, dt * 2.5);
+    c.dist += c.speed * dt;
+    // steering: lean moves the car toward a spot on the road (easy for little ones)
+    // with 2 players each car gets its own half of the road, so they never crash into each other
+    const targetX = game.cars.length === 2 ? (c.i === 0 ? -0.68 : 0.68) + steer * 0.55 : steer * 1.25;
+    c.x += (targetX - c.x) * Math.min(1, dt * 3.5);
+    // jump physics
+    if (jump && c.jz === 0 && c.jv === 0) { c.jv = 4.2; sfx.jump(); }
+    if (c.jz > 0 || c.jv > 0) { c.jz += c.jv * dt; c.jv -= 11 * dt; if (c.jz <= 0) { c.jz = 0; c.jv = 0; sfx.land(); } }
+    if (c.spin > 0) c.spin -= dt;
+    if (c.engine) { c.engine.o.frequency.setTargetAtTime(55 + c.speed * 9, AC.currentTime, 0.1); c.engine.g.gain.setTargetAtTime(0.05, AC.currentTime, 0.2); }
+
+    // hit stuff
+    for (const o of game.objs) {
+      if (o.gone || Math.abs(o.T - c.dist) > 0.6 || Math.abs(o.x - c.x) > 0.42) continue;
+      const pos = project(o.T, o.x);
+      if (o.type === "coin") { if (c.jz < 0.8) { o.gone = true; c.coins++; sfx.coin(); if (pos) burst(pos.x, pos.y, "#ffd43b", 8, 300); } }
+      else if (o.type === "star") { o.gone = true; c.coins += 5; sfx.star(); if (pos) { burst(pos.x, pos.y, "#ffd43b", 30); popup(pos.x, pos.y - 80 * S, "⭐ +5!", "#ffd43b", 90); } }
+      else if (o.type === "cone") {
+        if (c.jz > 0.25) { if (!o.jumped) { o.jumped = true; c.coins += 2; popup(pos.x, pos.y - 120 * S, "BIG JUMP! +2", "#8ce99a"); sfx.coin(); } }
+        else if (!o.hit) { o.hit = true; o.flyT = 0; c.slow = 0.9; c.spin = 0.7; sfx.bonk(); if (pos) popup(pos.x, pos.y - 120 * S, "BONK!", "#ff922b"); }
+      } else if (o.type === "puddle") {
+        if (c.jz > 0.25) { if (!o.jumped) { o.jumped = true; c.coins += 2; popup(pos.x, pos.y - 120 * S, "JUMPED IT! +2", "#8ce99a"); sfx.coin(); } }
+        else if (!o.hit) { o.hit = true; c.slow = 0.6; sfx.splash(); if (pos) { burst(pos.x, pos.y, "#74c0fc", 30, 600); popup(pos.x, pos.y - 120 * S, "SPLASH!", "#74c0fc"); } }
+      }
+    }
+    if (!c.finished && c.dist >= TRACK_LEN) {
+      c.finished = true; game.finishOrder.push(c.i); c.place = game.finishOrder.length;
+      sfx.fanfare(); for (let i = 0; i < 6; i++) burst(Math.random() * W, H * 0.3, CAR_COLORS[i % 2], 25);
+    }
+  }
+  for (const o of game.objs) if (o.hit && o.type === "cone") o.flyT += dt;
+
+  // camera follows the middle of the pack
+  // camera follows whoever is behind, so both cars always stay on screen;
+  // the leader can't get more than a few car-lengths ahead
+  const trail = Math.min(...game.cars.map(c => c.dist));
+  for (const c of game.cars) if (c.dist > trail + 5) c.dist = trail + 5;
+  game.cam += (trail - 1.9 - game.cam) * Math.min(1, dt * 5);
+
+  if (game.finishOrder.length) game.overTimer += dt;
+  if (game.cars.every(c => c.finished) || game.overTimer > 8) {
+    for (const c of game.cars) if (!c.finished) { c.finished = true; game.finishOrder.push(c.i); c.place = game.finishOrder.length; }
+    game.state = "over";
+  }
+}
+
+// =================== drawing ===================
+const HOR = () => H * 0.4;
+function project(T, x, y = 0) {
+  const z = T - game.cam;
+  if (z < 0.4) return null;
+  const s = H * 0.96 / z;
+  return { x: W / 2 + x * s, y: HOR() + (1 - y) * s, s, z };
+}
+function drawWorld() {
+  // sky + hills + sun
+  const sky = ctx.createLinearGradient(0, 0, 0, HOR());
+  sky.addColorStop(0, "#4dabf7"); sky.addColorStop(1, "#d0ebff");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, HOR() + 2);
+  ctx.fillStyle = "#40c057"; ctx.fillRect(0, HOR(), W, H - HOR());
+  ctx.fillStyle = "#ffe066"; ctx.beginPath(); ctx.arc(W * 0.82, H * 0.13, 70 * S, 0, 7); ctx.fill();
+  ctx.fillStyle = "#69db7c";
+  for (let i = 0; i < 6; i++) { ctx.beginPath(); ctx.ellipse(W * (i / 5) + ((game.cam * 2) % (W / 5)) * -0.1, HOR(), W * 0.16, H * 0.07, 0, Math.PI, 0); ctx.fill(); }
+
+  // road, drawn from far to near in slices
+  const near = game.cam + 0.5, far = game.cam + 70;
+  const seg = 1;
+  let startT = Math.floor(far / seg) * seg;
+  for (let T = startT; T >= Math.floor(near); T -= seg) {
+    const a = project(T + seg, 0), b = project(Math.max(T, near), 0);
+    if (!a || !b) continue;
+    const y0 = a.y, y1 = b.y + 1;
+    const stripe = Math.floor(T / 2) % 2 === 0;
+    ctx.fillStyle = stripe ? "#51cf66" : "#40c057"; ctx.fillRect(0, y0, W, y1 - y0);
+    const rw = 1.65, rumble = 0.15;
+    quad(a, b, rw + rumble, stripe ? "#fff" : "#fa5252");
+    quad(a, b, rw, stripe ? "#868e96" : "#7d858c");
+    if (stripe) quad(a, b, 0.05, "#fff");
+    if (T <= TRACK_LEN && T + seg > TRACK_LEN) { // checkered finish line
+      for (let k = -8; k < 8; k++) { ctx.fillStyle = (k % 2 === 0) ? "#fff" : "#000"; const x0 = W / 2 + (k / 8) * rw * a.s, x1 = W / 2 + ((k + 1) / 8) * rw * a.s; ctx.fillRect(x0, y0, x1 - x0, y1 - y0); }
+    }
+  }
+  function quad(a, b, hw, color) {
+    ctx.fillStyle = color; ctx.beginPath();
+    ctx.moveTo(W / 2 - hw * a.s, a.y); ctx.lineTo(W / 2 + hw * a.s, a.y);
+    ctx.lineTo(W / 2 + hw * b.s, b.y); ctx.lineTo(W / 2 - hw * b.s, b.y); ctx.fill();
+  }
+}
+function drawSprites() {
+  // collect everything with depth, draw far -> near
+  const list = [];
+  for (const s of game.scenery) list.push({ T: s.T, draw: () => { const p = project(s.T, s.x); if (!p || p.z > 70) return; emoji(s.e, p.x, p.y - p.s * 0.35, p.s * 0.7); } });
+  for (const o of game.objs) if (!o.gone) list.push({ T: o.T, draw: () => drawObj(o) });
+  for (const c of game.cars) list.push({ T: c.dist, draw: () => drawCar(c) });
+  // finish banner
+  list.push({ T: TRACK_LEN, draw: () => { const p = project(TRACK_LEN, 0); if (!p || p.z > 70) return; const hw = 1.9 * p.s, top = p.y - 1.2 * p.s;
+    ctx.fillStyle = "#333"; ctx.fillRect(W / 2 - hw, top, 0.06 * p.s, 1.2 * p.s); ctx.fillRect(W / 2 + hw - 0.06 * p.s, top, 0.06 * p.s, 1.2 * p.s);
+    ctx.fillStyle = "#fa5252"; ctx.fillRect(W / 2 - hw, top, hw * 2, 0.28 * p.s); txt("FINISH", W / 2, top + 0.14 * p.s, 0.2 * p.s / S, "#fff"); } });
+  list.sort((a, b) => b.T - a.T).forEach(i => i.draw());
+}
+function emoji(e, x, y, size) { if (size < 4) return; ctx.font = `${size}px serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(e, x, y); }
+function drawObj(o) {
+  const p = project(o.T, o.x); if (!p || p.z > 70) return;
+  const s = p.s;
+  if (o.type === "coin") {
+    const spin = Math.abs(Math.cos(game.t * 4 + o.T));
+    ctx.fillStyle = "#fcc419"; ctx.strokeStyle = "#e67700"; ctx.lineWidth = s * 0.03;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y - s * 0.3, s * 0.15 * spin + 1, s * 0.15, 0, 0, 7); ctx.fill(); ctx.stroke();
+  } else if (o.type === "star") {
+    ctx.save(); ctx.translate(p.x, p.y - s * 0.4); ctx.rotate(game.t * 2); ctx.fillStyle = "#ffd43b"; ctx.shadowColor = "#fff3bf"; ctx.shadowBlur = s * 0.2; ctx.beginPath();
+    for (let i = 0; i < 10; i++) { const r = (i % 2 ? 0.1 : 0.24) * s, a = i / 10 * 6.283 - 1.57; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+    ctx.fill(); ctx.restore();
+  } else if (o.type === "cone") {
+    let x = p.x, y = p.y, rot = 0;
+    if (o.hit) { x += o.flyT * s * 2 * (o.x > 0 ? 1 : -1); y -= Math.sin(Math.min(3.14, o.flyT * 4)) * s * 0.6; rot = o.flyT * 10; if (o.flyT > 0.8) return; }
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    ctx.fillStyle = "#ff922b"; ctx.beginPath(); ctx.moveTo(-s * 0.15, 0); ctx.lineTo(s * 0.15, 0); ctx.lineTo(0, -s * 0.4); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.fillRect(-s * 0.09, -s * 0.2, s * 0.18, s * 0.06);
+    ctx.fillStyle = "#e8590c"; ctx.fillRect(-s * 0.2, -s * 0.03, s * 0.4, s * 0.04);
+    ctx.restore();
+  } else if (o.type === "puddle") {
+    ctx.fillStyle = "rgba(51,154,240,.85)"; ctx.beginPath(); ctx.ellipse(p.x, p.y - s * 0.02, s * 0.32, s * 0.07, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,.5)"; ctx.beginPath(); ctx.ellipse(p.x - s * 0.1, p.y - s * 0.04, s * 0.08, s * 0.015, 0, 0, 7); ctx.fill();
+  }
+}
+function drawCar(c) {
+  const ground = project(c.dist, c.x); if (!ground) return;
+  const p = project(c.dist, c.x, c.jz);
+  const s = ground.s, w = s * 0.56, h = s * 0.34;
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,.3)"; ctx.beginPath(); ctx.ellipse(ground.x, ground.y, w * 0.55 / (1 + c.jz), h * 0.18, 0, 0, 7); ctx.fill();
+  ctx.save(); ctx.translate(p.x, p.y);
+  const wob = c.spin > 0 ? Math.sin(c.spin * 30) * 0.25 : (c.x - (c.lastX ?? c.x)) * 3;
+  c.lastX = c.x; ctx.rotate(wob);
+  const col = CAR_COLORS[c.i];
+  // wheels
+  ctx.fillStyle = "#212529";
+  ctx.fillRect(-w * 0.5, -h * 0.35, w * 0.18, h * 0.38); ctx.fillRect(w * 0.32, -h * 0.35, w * 0.18, h * 0.38);
+  // body
+  rr(-w * 0.45, -h * 0.75, w * 0.9, h * 0.55, h * 0.15, col);
+  rr(-w * 0.3, -h * 1.1, w * 0.6, h * 0.45, h * 0.15, col);
+  rr(-w * 0.24, -h * 1.02, w * 0.48, h * 0.3, h * 0.08, "#d0ebff"); // rear window
+  // driver helmet peeking out
+  ctx.fillStyle = "#ffd43b"; ctx.beginPath(); ctx.arc(0, -h * 0.9, h * 0.12, 0, 7); ctx.fill();
+  // lights + number
+  ctx.fillStyle = "#ffe066"; ctx.fillRect(-w * 0.4, -h * 0.6, w * 0.1, h * 0.1); ctx.fillRect(w * 0.3, -h * 0.6, w * 0.1, h * 0.1);
+  txt(String(c.i + 1), 0, -h * 0.45, h * 0.32 / S, "#fff");
+  // exhaust puffs when running fast
+  if (c.speed > 10 && Math.random() < 0.3) game.particles.push({ x: p.x + (Math.random() - 0.5) * w * 0.3, y: p.y - h * 0.2, vx: 0, vy: 150 * S, life: 0.4, color: "rgba(255,255,255,.7)" });
+  ctx.restore();
+}
+function rr(x, y, w, h, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
+function txt(t, x, y, size, color = "#fff", align = "center") {
+  ctx.font = `bold ${size * S}px "Arial Rounded MT Bold", "Trebuchet MS", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  ctx.lineWidth = size * S * 0.14; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.strokeText(t, x, y);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function drawCameraInset() {
+  // small mirrored camera view so the kids can see themselves
+  if (video.readyState < 2) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const ih = H * 0.2, iw = ih * vw / vh, ix = W / 2 - iw / 2, iy = 16 * S;
+  ctx.save(); ctx.beginPath(); ctx.roundRect(ix, iy, iw, ih, 16 * S); ctx.clip();
+  ctx.translate(ix + iw, iy); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, iw, ih); ctx.restore();
+  const sc = iw / vw;
+  const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+  poses.forEach((p, i) => {
+    const carIdx = game.cars.length === 2 ? i : 0;
+    ctx.strokeStyle = CAR_COLORS[poses.length === 1 && game.cars.length === 2 ? ((p[11].x < vw / 2) ? 0 : 1) : carIdx] ?? "#fff";
+    ctx.lineWidth = 4 * S; ctx.lineCap = "round";
+    for (const [a, b] of BONES) { ctx.beginPath(); ctx.moveTo(ix + p[a].x * sc, iy + p[a].y * sc); ctx.lineTo(ix + p[b].x * sc, iy + p[b].y * sc); ctx.stroke(); }
+  });
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 4 * S; ctx.beginPath(); ctx.roundRect(ix, iy, iw, ih, 16 * S); ctx.stroke();
+}
+function drawHUD() {
+  game.cars.forEach((c, i) => {
+    const left = i === 0, x = left ? 40 * S : W - 40 * S, al = left ? "left" : "right";
+    txt(`🪙 ${c.coins}`, x, 70 * S, 80, CAR_COLORS[i], al);
+    // run meter: shows how hard they're running
+    const bw = 300 * S, bx = left ? x : x - bw, by = 130 * S;
+    ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.beginPath(); ctx.roundRect(bx, by, bw, 34 * S, 17 * S); ctx.fill();
+    ctx.fillStyle = c.run > 0.7 ? "#ff6b6b" : c.run > 0.35 ? "#ffd43b" : "#8ce99a";
+    ctx.beginPath(); ctx.roundRect(bx, by, Math.max(34 * S, bw * c.run), 34 * S, 17 * S); ctx.fill();
+    txt(c.run > 0.7 ? "🔥 SUPER FAST!" : "🏃 RUN to go fast!", bx + bw / 2, by + 17 * S, 26);
+  });
+  // progress bar along the bottom
+  const px = W * 0.2, pw = W * 0.6, py = H - 50 * S;
+  ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.beginPath(); ctx.roundRect(px, py - 10 * S, pw, 20 * S, 10 * S); ctx.fill();
+  emoji("🏁", px + pw + 30 * S, py, 50 * S);
+  for (const c of game.cars) { ctx.fillStyle = CAR_COLORS[c.i]; ctx.beginPath(); ctx.arc(px + pw * Math.min(1, c.dist / TRACK_LEN), py, 18 * S, 0, 7); ctx.fill(); }
+}
+
+function draw() {
+  drawWorld();
+  drawSprites();
+  for (const p of game.particles) { ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, 12 * S, 12 * S); }
+  ctx.globalAlpha = 1;
+  for (const p of game.popups) { ctx.globalAlpha = Math.min(1, p.life * 2); txt(p.text, p.x, p.y, p.size, p.color); }
+  ctx.globalAlpha = 1;
+  drawCameraInset();
+  if (game.state !== "menu") drawHUD();
+
+  if (game.state === "countdown") {
+    const n = Math.ceil(game.countdown);
+    txt(n > 3 ? "Get ready!" : String(n), W / 2, H * 0.5, 240, n > 3 ? "#fff" : ["#8ce99a", "#ffd43b", "#ff6b6b"][n - 1]);
+    txt("Lean to steer · Run on the spot to go fast · JUMP to hop!", W / 2, H * 0.68, 50);
+  }
+  if (game.state === "race" && game.t % 1 < 0.6 && game.cars.some(c => c.finished)) txt("🏁 FINISH! 🏁", W / 2, H * 0.3, 140, "#ffd43b");
+
+  if (game.state === "menu" || game.state === "over") {
+    ctx.fillStyle = "rgba(11,16,48,.55)"; ctx.fillRect(0, 0, W, H);
+    if (game.state === "menu") {
+      txt("🏎️ ZOOM ZOOM RACERS 🏎️", W / 2, H * 0.32, 130, "#ffd43b");
+      txt("⬅️ Lean to steer ➡️    🏃 Run on the spot to go fast", W / 2, H * 0.45, 55);
+      txt("🦘 JUMP over cones and puddles    🪙 Grab the coins!", W / 2, H * 0.53, 55);
+      txt(poses.length >= 2 ? "2 racers ready! 🚗🚙" : poses.length === 1 ? "1 racer ready! (stand side by side for 2 cars)" : "Step back so the camera can see you head to toe", W / 2, H * 0.62, 45, "#ffc9c9");
+    } else {
+      txt("🏆 WHAT A RACE! 🏆", W / 2, H * 0.32, 130, "#ffd43b");
+      game.finishOrder.forEach((ci, k) => {
+        const c = game.cars[ci];
+        txt(`${k === 0 ? "🥇" : "🥈"} ${CAR_NAMES[ci]}  —  🪙 ${c.coins} coins`, W / 2, H * (0.45 + k * 0.09), 70, CAR_COLORS[ci]);
+      });
+    }
+    txt("🙌 Raise BOTH hands over your head to race! 🙌", W / 2, H * 0.76, 65, "#8ce99a");
+    if (game.raise > 0) { ctx.strokeStyle = "#8ce99a"; ctx.lineWidth = 20 * S; ctx.beginPath(); ctx.arc(W / 2, H * 0.88, 55 * S, -1.57, -1.57 + game.raise / 1.2 * 6.283); ctx.stroke(); }
+  }
+  if (!AC || AC.state !== "running") txt("🔊 Click the screen once to turn on sound", W / 2, H - 110 * S, 36, "#ffe066");
+  if (status) txt(status, W / 2, H - 160 * S, 40, "#ffc9c9");
+}
+
+// =================== loop ===================
+buildTrack();
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  track(now, dt); update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

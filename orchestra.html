@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Little Maestro</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1a0b12; overflow: hidden; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #help { position: fixed; bottom: 8px; right: 12px; font-size: 13px; opacity: .5; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="help">F = fullscreen · 1–6 = pick song · Enter = start · H = game menu · no camera? Space = beat, ↑/↓ loud/soft, ←/→ point</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// =================== setup ===================
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+let W = 0, H = 0, S = 1;
+function resize() { W = canvas.width = innerWidth * devicePixelRatio; H = canvas.height = innerHeight * devicePixelRatio; S = H / 1080; }
+addEventListener("resize", resize); resize();
+
+let status = "Loading the body tracker…";
+let landmarker = null;
+(async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream; await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task", delegate: "GPU" },
+      runningMode: "VIDEO", numPoses: 2, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    status = "";
+  } catch (e) { status = "Couldn't start the camera: " + e.message; console.error(e); }
+})();
+
+// =================== the orchestra (synthesized instruments) ===================
+const SECTIONS = [
+  { name: "Violins", icon: "🎻", band: ["🐰", "🐱", "🐼"], color: "#ff8787" },
+  { name: "Piano", icon: "🎹", band: ["🐻"], color: "#74c0fc" },
+  { name: "Trumpets", icon: "🎺", band: ["🐸", "🐵", "🐷"], color: "#ffd43b" },
+  { name: "Drums", icon: "🥁", band: ["🦁", "🐯"], color: "#8ce99a" },
+];
+let AC = null, master, orch, secGain = [], noiseBuf;
+function audio() {
+  if (!AC) {
+    AC = new AudioContext();
+    master = AC.createGain(); master.gain.value = 0.9; master.connect(AC.destination);
+    // a little "concert hall" echo
+    const verb = AC.createConvolver(), len = AC.sampleRate * 2, ir = AC.createBuffer(2, len, AC.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3; }
+    verb.buffer = ir; const wet = AC.createGain(); wet.gain.value = 0.25; verb.connect(wet); wet.connect(master);
+    orch = AC.createGain(); orch.gain.value = 0.6; orch.connect(master); orch.connect(verb);
+    secGain = SECTIONS.map(() => { const g = AC.createGain(); g.gain.value = 0.7; g.connect(orch); return g; });
+    noiseBuf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function env(g, t, a, peak, dur, rel = 0.15) {
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a);
+  g.gain.setValueAtTime(peak, t + Math.max(a, dur - rel)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rel);
+}
+function osc(type, f, t, end, dest, detune = 0) { const o = AC.createOscillator(); o.type = type; o.frequency.value = f; o.detune.value = detune; o.connect(dest); o.start(t); o.stop(end); return o; }
+function noiseHit(t, dur, vol, type, freq, dest) {
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = noiseBuf; f.type = type; f.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f); f.connect(g); g.connect(dest); s.start(t); s.stop(t + dur + 0.05);
+}
+const INST = {
+  violin(f, dur) { // two detuned saws + vibrato = string section
+    const t = AC.currentTime, g = AC.createGain(), lp = AC.createBiquadFilter();
+    lp.type = "lowpass"; lp.frequency.value = 2600; lp.connect(g); g.connect(secGain[0]);
+    env(g, t, 0.05, 0.09, dur);
+    const lfo = AC.createOscillator(), lg = AC.createGain(); lfo.frequency.value = 5.5; lg.gain.value = f * 0.006; lfo.connect(lg);
+    for (const dt of [-7, 7]) { const o = osc("sawtooth", f, t, t + dur + 0.3, lp, dt); lg.connect(o.frequency); }
+    lfo.start(t); lfo.stop(t + dur + 0.3);
+  },
+  piano(freqs, dur) {
+    const t = AC.currentTime;
+    for (const f of freqs) { const g = AC.createGain(); g.connect(secGain[1]); g.gain.setValueAtTime(0.09, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.5 + 0.3); osc("triangle", f, t, t + dur * 1.5 + 0.35, g); }
+  },
+  bass(f, dur) {
+    const t = AC.currentTime, g = AC.createGain(); g.connect(secGain[1]); env(g, t, 0.02, 0.22, dur * 0.9); osc("triangle", f, t, t + dur + 0.3, g);
+  },
+  brass(freqs, dur) {
+    const t = AC.currentTime;
+    for (const f of freqs) { const g = AC.createGain(), lp = AC.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.setValueAtTime(600, t); lp.frequency.linearRampToValueAtTime(1800, t + 0.08); lp.connect(g); g.connect(secGain[2]); env(g, t, 0.04, 0.06, dur); osc("sawtooth", f, t, t + dur + 0.3, lp); }
+  },
+  kick() { const t = AC.currentTime, g = AC.createGain(), o = AC.createOscillator(); o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.3); g.gain.setValueAtTime(0.7, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4); o.connect(g); g.connect(secGain[3]); o.start(t); o.stop(t + 0.45); },
+  snare() { noiseHit(AC.currentTime, 0.18, 0.3, "highpass", 1500, secGain[3]); },
+  cymbal() { noiseHit(AC.currentTime, 1.4, 0.18, "highpass", 6000, secGain[3]); },
+  bells() { const t = AC.currentTime; for (let i = 0; i < 4; i++) noiseHit(t + i * 0.012, 0.12, 0.12, "bandpass", 7000 + i * 900, secGain[3]); },
+};
+const sfx = {
+  tick: () => { if (!AC) return; const t = AC.currentTime, g = AC.createGain(); g.connect(master); g.gain.setValueAtTime(0.15, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.08); osc("sine", 1500, t, t + 0.1, g); },
+  star: () => { if (!AC) return; [1047, 1319, 1568, 2093].forEach((f, i) => { const t = AC.currentTime + i * 0.07, g = AC.createGain(); g.connect(master); g.gain.setValueAtTime(0.1, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3); osc("square", f, t, t + 0.35, g); }); },
+  applause: () => { if (!AC) return; for (let i = 0; i < 140; i++) noiseHit(AC.currentTime + Math.random() * 3.5, 0.06, 0.15 + Math.random() * 0.1, "bandpass", 1200 + Math.random() * 1500, master); },
+};
+
+// =================== songs (all public domain) ===================
+const NOTE = { C: 0, "C#": 1, D: 2, "D#": 3, E: 4, F: 5, "F#": 6, G: 7, "G#": 8, A: 9, "A#": 10, B: 11 };
+const hz = n => { const m = n.match(/^([A-G]#?)(\d)$/); return 440 * 2 ** ((12 * (+m[2] + 1) + NOTE[m[1]] - 69) / 12); };
+const CHORD = { C: ["C", "E", "G"], F: ["F", "A", "C"], G: ["G", "B", "D"], D: ["D", "F#", "A"], Em: ["E", "G", "B"], B: ["B", "D#", "F#"], Am: ["A", "C", "E"] };
+// melody: "note:beats" (R = rest) ; chords: one per 2 beats (or per bar for 3/4 songs: chordBeats: 3)
+const JB_A = "E4:1 E4:1 E4:2 E4:1 E4:1 E4:2 E4:1 G4:1 C4:1.5 D4:0.5 E4:4 F4:1 F4:1 F4:1.5 F4:0.5 F4:1 E4:1 E4:1 E4:0.5 E4:0.5 ";
+const DH_L1 = "G4:1.5 F4:0.5 E4:1 D4:1 C4:1 D4:1 E4:1 C4:1 D4:0.5 E4:0.5 F4:0.5 D4:0.5 E4:1.5 D4:0.5 C4:1 B3:1 C4:2 ";
+const WW = "G4:1 G4:0.5 A4:0.5 G4:0.5 F#4:0.5 E4:1 E4:1 E4:1 A4:1 A4:0.5 B4:0.5 A4:0.5 G4:0.5 F#4:1 D4:1 D4:1 B4:1 B4:0.5 C5:0.5 B4:0.5 A4:0.5 G4:1 E4:1 D4:0.5 D4:0.5 E4:1 A4:1 F#4:1 ";
+const SONGS = [
+  { title: "Jingle Bells", emoji: "🔔", start: 110, bells: true, xmas: true,
+    melody: JB_A + "E4:1 D4:1 D4:1 E4:1 D4:2 G4:2 " + JB_A + "G4:1 G4:1 F4:1 D4:1 C4:4",
+    chords: "C C C C C C C C F F C C G G G G C C C C C C C C F F C C G G C C" },
+  { title: "We Wish You a Merry Christmas", emoji: "🎄", start: 100, chordBeats: 3, xmas: true,
+    melody: "R:2 D4:1 " + WW + "G4:2 D4:1 " + WW + "G4:3",
+    chords: "G G C D D Em C D G G C D D Em C D G" },
+  { title: "Deck the Halls", emoji: "🎁", start: 100, xmas: true,
+    melody: DH_L1 + DH_L1 + "D4:1.5 E4:0.5 F4:1 D4:1 E4:1.5 F4:0.5 G4:1 D4:1 E4:0.5 F#4:0.5 G4:1 A4:0.5 B4:0.5 C5:1 B4:1 A4:1 G4:2 " + DH_L1,
+    chords: "C G C C G C G C C G C C G C G C G G C G C D G G C G C C G C G C" },
+  { title: "Twinkle Twinkle Little Star", emoji: "⭐", start: 84,
+    melody: "C4:1 C4:1 G4:1 G4:1 A4:1 A4:1 G4:2 F4:1 F4:1 E4:1 E4:1 D4:1 D4:1 C4:2 G4:1 G4:1 F4:1 F4:1 E4:1 E4:1 D4:2 G4:1 G4:1 F4:1 F4:1 E4:1 E4:1 D4:2 C4:1 C4:1 G4:1 G4:1 A4:1 A4:1 G4:2 F4:1 F4:1 E4:1 E4:1 D4:1 D4:1 C4:2",
+    chords: "C F C C F C G C C F C G C F C G C F C C F C G C" },
+  { title: "Ode to Joy", emoji: "🎉", start: 96,
+    melody: "E4:1 E4:1 F4:1 G4:1 G4:1 F4:1 E4:1 D4:1 C4:1 C4:1 D4:1 E4:1 E4:1.5 D4:0.5 D4:2 E4:1 E4:1 F4:1 G4:1 G4:1 F4:1 E4:1 D4:1 C4:1 C4:1 D4:1 E4:1 D4:1.5 C4:0.5 C4:2 D4:1 D4:1 E4:1 C4:1 D4:1 E4:0.5 F4:0.5 E4:1 C4:1 D4:1 E4:0.5 F4:0.5 E4:1 D4:1 C4:1 D4:1 G3:2 E4:1 E4:1 F4:1 G4:1 G4:1 F4:1 E4:1 D4:1 C4:1 C4:1 D4:1 E4:1 D4:1.5 C4:0.5 C4:2",
+    chords: "C C G G C C G G C C G G C C G C G G G G G G C G C C G G C C G C" },
+  { title: "Hall of the Mountain King", emoji: "👑", start: 80, speedUp: true,
+    melody: ("E4:0.5 F#4:0.5 G4:0.5 A4:0.5 B4:0.5 G4:0.5 B4:1 A#4:0.5 F#4:0.5 A#4:1 A4:0.5 F4:0.5 A4:1 E4:0.5 F#4:0.5 G4:0.5 A4:0.5 B4:0.5 G4:0.5 B4:0.5 E5:0.5 D5:0.5 B4:0.5 G4:0.5 B4:0.5 D5:2 ").repeat(4).trim(),
+    chords: "Em Em B B Em Em G G ".repeat(4).trim() },
+];
+function buildEvents(song) {
+  const ev = [];
+  let b = 0;
+  for (const tok of song.melody.trim().split(/\s+/)) { const [n, d] = tok.split(":"); if (n !== "R") ev.push({ beat: b, dur: +d, kind: "mel", f: hz(n) }); b += +d; }
+  const chords = song.chords.trim().split(/\s+/), cb = song.chordBeats || 2;
+  chords.forEach((c, k) => {
+    const at = k * cb, notes = CHORD[c];
+    ev.push({ beat: at, dur: cb, kind: "bass", f: hz(notes[0] + "2") });
+    for (let o = 0; o < cb; o++) ev.push({ beat: at + o, dur: 1, kind: "piano", fs: notes.map(n => hz(n + "4") / 2) });
+    if (cb === 3 || k % 2 === 0) ev.push({ beat: at, dur: 1.5, kind: "brass", fs: notes.map(n => hz(n + "4") / (n === notes[0] ? 2 : 1)) });
+    ev.push({ beat: at, kind: "kick" });
+    for (let o = 1; o < cb; o++) ev.push({ beat: at + o, kind: "snare" });
+    if (song.bells) for (let o = 0; o < cb; o++) ev.push({ beat: at + o, kind: "bells" }, { beat: at + o + 0.5, kind: "bells" });
+    if (k % (cb === 3 ? 4 : 8) === 0) ev.push({ beat: at, kind: "cymbal" });
+  });
+  const total = Math.max(b, chords.length * cb);
+  ev.push({ beat: total - 2, kind: "cymbal" });
+  ev.sort((a, b) => a.beat - b.beat);
+  return { ev, total };
+}
+
+// =================== conducting detection ===================
+// A "beat" = the bottom of a baton stroke: the hand was moving down, then turns to go up.
+let poses = [];
+const kids = []; // per tracked kid
+let lastVideoTime = -1;
+function videoRect() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const sc = Math.max(W / vw, H / vh), dw = vw * sc, dh = vh * sc;
+  return { dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
+}
+function track(now, dt) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  const r = videoRect();
+  poses = (res.landmarks || []).map(l => l.map(p => ({ x: W - (r.dx + p.x * r.dw), y: r.dy + p.y * r.dh, v: p.visibility ?? 1 })))
+    .sort((a, b) => a[0].x - b[0].x);
+  poses.forEach((p, i) => readKid(p, i, dt, now / 1000));
+  for (let i = poses.length; i < kids.length; i++) if (kids[i]) kids[i].present = false;
+}
+function readKid(p, i, dt, t) {
+  const k = kids[i] ||= { hands: [{}, {}], lastBeat: -9, bpm: 0, trail: [], present: true, point: -1 };
+  k.present = true;
+  const sw = Math.max(20 * S, Math.hypot(p[11].x - p[12].x, p[11].y - p[12].y));
+  k.sw = sw; k.handsUp = p[15].y < p[0].y && p[16].y < p[0].y;
+  [15, 16].forEach((idx, h) => {
+    const w = p[idx], st = k.hands[h];
+    if (w.v < 0.5) return;
+    if (st.y != null && dt > 0) {
+      const vy = (w.y - st.y) / dt / sw;
+      st.vy = (st.vy ?? 0) * 0.5 + vy * 0.5;
+      if (st.top == null || w.y < st.top) st.top = w.y;
+      if (st.vy > 1.2) st.down = true;              // moving down
+      if (st.down && st.vy < -0.8) {                // turned around at the bottom -> BEAT
+        const amp = (st.y - st.top) / sw;
+        st.down = false; st.top = w.y;
+        if (amp > 0.35 && t - k.lastBeat > 0.22) onBeat(k, t, amp);
+      }
+    }
+    st.y = w.y; st.x = w.x;
+  });
+  // baton trail = the higher hand
+  const hi = p[15].y < p[16].y ? p[15] : p[16];
+  k.trail.push({ x: hi.x, y: hi.y }); if (k.trail.length > 14) k.trail.shift();
+  // pointing at a section: a hand reaching up above the shoulders
+  const shoulderY = Math.min(p[11].y, p[12].y);
+  k.point = hi.y < shoulderY ? Math.max(0, Math.min(3, Math.floor((hi.x / W) * 4))) : -1;
+}
+function onBeat(k, t, amp) {
+  const iv = t - k.lastBeat;
+  if (iv > 0.25 && iv < 2) { const b = Math.max(40, Math.min(200, 60 / iv)); k.bpm = k.bpm ? k.bpm * 0.5 + b * 0.5 : b; }
+  k.lastBeat = t;
+  conductorBeat(t, amp);
+}
+
+// =================== game ===================
+const game = { state: "menu", song: 0, pos: 0, idx: 0, ev: [], total: 0, bpm: 90, loud: 0.6, playing: false, lastBeat: -9, beatFlash: 0,
+  stars: 0, challenge: null, nextChallenge: 6, parts: [], popups: [], raise: 0, spot: [0, 0, 0, 0], bravoT: 0, maxBpm: 0, keyPoint: -1, keyLoud: null };
+function now() { return performance.now() / 1000; }
+
+function startSong() {
+  audio();
+  const built = buildEvents(SONGS[game.song]);
+  Object.assign(game, { state: "play", pos: 0, idx: 0, ev: built.ev, total: built.total, bpm: SONGS[game.song].start, playing: false, started: false,
+    stars: 0, challenge: null, nextChallenge: 8, popups: [], maxBpm: 0, lastBeat: -9 });
+  for (const k of kids) if (k) k.bpm = 0;
+}
+function conductorBeat(t, amp) {
+  game.beatFlash = 1;
+  game.loud += (Math.max(0.25, Math.min(1, amp / 2.4)) - game.loud) * 0.5;
+  if (game.state !== "play") return;
+  if (!game.started) { game.started = true; game.pos = -0.0001; }
+  // pull the music toward the conductor's beat
+  const frac = game.pos - Math.round(game.pos);
+  if (Math.abs(frac) < 0.45) game.pos -= frac * 0.35;
+  game.lastBeat = t;
+}
+function popup(x, y, text, color = "#fff", size = 64) { game.popups.push({ x, y, text, color, size, life: 1.4 }); }
+
+const CHALLENGES = [
+  () => ({ type: "loud", text: "Make it LOUD! 💥 BIG arms!" }),
+  () => ({ type: "soft", text: "Shhh… make it SOFT 🤫 tiny arms" }),
+  () => ({ type: "fast", text: "Go FAST! 🐇 Quick arms!" }),
+  () => ({ type: "slow", text: "Go s-l-o-w-l-y 🐢" }),
+  () => { const s = Math.floor(Math.random() * 4); return { type: "solo", sec: s, text: `Point up at the ${SECTIONS[s].icon} ${SECTIONS[s].name.toUpperCase()}!` }; },
+];
+
+function update(dt) {
+  const t = now();
+  for (const p of game.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.g * dt; p.life -= dt * 0.6; p.rot += dt * 2; }
+  game.parts = game.parts.filter(p => p.life > 0);
+  for (const p of game.popups) { p.y -= 60 * S * dt; p.life -= dt; }
+  game.popups = game.popups.filter(p => p.life > 0);
+  game.beatFlash = Math.max(0, game.beatFlash - dt * 3);
+
+  // keyboard: Space = beat, arrows = loud/soft & point
+  if (game.keyLoud != null) game.loud = game.keyLoud;
+
+  // tempo = average of the kids who are conducting right now
+  const active = kids.filter(k => k && k.present && k.bpm && t - k.lastBeat < 2.5);
+  if (active.length) game.bpm += (active.reduce((s, k) => s + k.bpm, 0) / active.length - game.bpm) * Math.min(1, dt * 3);
+
+  // spotlights from pointing kids
+  const pointed = new Set(kids.filter(k => k && k.present && k.point >= 0).map(k => k.point));
+  if (game.keyPoint >= 0) pointed.add(game.keyPoint);
+  for (let s = 0; s < 4; s++) game.spot[s] += ((pointed.has(s) ? 1 : 0) - game.spot[s]) * Math.min(1, dt * 6);
+  if (AC) {
+    secGain.forEach((g, s) => g.gain.setTargetAtTime(pointed.size ? (game.spot[s] > 0.5 ? 1.4 : 0.45) : 0.75, AC.currentTime, 0.1));
+    orch.gain.setTargetAtTime(game.state === "play" ? 0.15 + game.loud * 0.85 : 0.6, AC.currentTime, 0.15);
+  }
+
+  if (game.state === "menu") {
+    const up = kids.some(k => k && k.present && k.handsUp);
+    game.raise = up ? game.raise + dt : Math.max(0, game.raise - dt * 2);
+    if (game.raise > 1.2) { game.raise = 0; startSong(); }
+    return;
+  }
+  if (game.state === "bravo") {
+    game.bravoT -= dt;
+    if (Math.random() < dt * 25) game.parts.push({ x: Math.random() * W, y: -40 * S, vx: (Math.random() - 0.5) * 200 * S, vy: 200 * S, g: 200 * S, life: 2.5, rot: 0, e: ["🌹", "💐", "⭐", "🎉"][Math.floor(Math.random() * 4)] });
+    if (game.bravoT <= 0) { game.state = "menu"; game.song = (game.song + 1) % SONGS.length; }
+    return;
+  }
+
+  // ---- play: the orchestra only plays while someone conducts ----
+  const waitLimit = Math.max(2, 2.5 * 60 / game.bpm);
+  game.playing = game.started && t - game.lastBeat < waitLimit;
+  if (game.playing) {
+    game.pos += dt * game.bpm / 60;
+    game.maxBpm = Math.max(game.maxBpm, game.bpm);
+    const sec = 60 / game.bpm;
+    while (game.idx < game.ev.length && game.ev[game.idx].beat <= game.pos) {
+      const e = game.ev[game.idx++];
+      if (!AC) continue;
+      if (e.kind === "mel") { INST.violin(e.f, e.dur * sec * 0.95); noteFx(0); }
+      else if (e.kind === "piano") { INST.piano(e.fs, e.dur * sec); noteFx(1); }
+      else if (e.kind === "bass") INST.bass(e.f, e.dur * sec);
+      else if (e.kind === "brass") { INST.brass(e.fs, e.dur * sec); noteFx(2); }
+      else { INST[e.kind](); if (e.kind === "kick" || e.kind === "cymbal") noteFx(3); }
+    }
+    if (game.pos >= game.total) {
+      game.state = "bravo"; game.bravoT = 8; game.stars += 1;
+      setTimeout(() => sfx.applause(), 400);
+    }
+  }
+
+  // ---- little challenges for stars ----
+  if (game.playing) {
+    if (!game.challenge) {
+      game.nextChallenge -= dt;
+      if (game.nextChallenge <= 0) {
+        const pick = SONGS[game.song].speedUp && Math.random() < 0.5 ? CHALLENGES[2] : CHALLENGES[Math.floor(Math.random() * CHALLENGES.length)];
+        game.challenge = { ...pick(), hold: 0, time: 9 };
+      }
+    } else {
+      const c = game.challenge;
+      c.time -= dt;
+      const ok = c.type === "loud" ? game.loud > 0.72 : c.type === "soft" ? game.loud < 0.42 : c.type === "fast" ? game.bpm > 125 :
+                 c.type === "slow" ? game.bpm < 75 : game.spot[c.sec] > 0.6;
+      c.hold = ok ? c.hold + dt : Math.max(0, c.hold - dt * 0.5);
+      if (c.hold > 1.5) {
+        game.stars++; sfx.star(); popup(W / 2, H * 0.3, ["BRAVO! ⭐", "WONDERFUL! ⭐", "MAGNIFICO! ⭐", "SUPERSTAR! ⭐"][Math.floor(Math.random() * 4)], "#ffd43b", 100);
+        game.challenge = null; game.nextChallenge = 5 + Math.random() * 3;
+      } else if (c.time <= 0) { game.challenge = null; game.nextChallenge = 4; }
+    }
+  }
+}
+function secPos(s) { return { x: W * (0.2 + s * 0.2), y: H * 0.5 }; }
+function noteFx(s) {
+  const p = secPos(s);
+  game.parts.push({ x: p.x + (Math.random() - 0.5) * 160 * S, y: p.y - 40 * S, vx: (Math.random() - 0.5) * 60 * S, vy: -(150 + 200 * game.loud) * S, g: 0, life: 1.3, rot: 0, e: Math.random() < 0.5 ? "♪" : "♫", color: SECTIONS[s].color, size: 40 + 40 * game.loud });
+}
+
+// =================== drawing ===================
+function txt(t, x, y, size, color = "#fff", align = "center") {
+  ctx.font = `bold ${size * S}px "Arial Rounded MT Bold", "Trebuchet MS", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  ctx.lineWidth = size * S * 0.14; ctx.strokeStyle = "rgba(0,0,0,.65)"; ctx.strokeText(t, x, y);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function emoji(e, x, y, size) { ctx.font = `${size}px serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(e, x, y); }
+function drawStage() {
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, "#2b0f1c"); g.addColorStop(1, "#14070d");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stage floor
+  const f = ctx.createLinearGradient(0, H * 0.58, 0, H); f.addColorStop(0, "#9c5b2e"); f.addColorStop(1, "#5c3317");
+  ctx.fillStyle = f; ctx.beginPath(); ctx.moveTo(W * 0.08, H * 0.6); ctx.lineTo(W * 0.92, H * 0.6); ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.fill();
+  // faint camera so the kids can see themselves conducting
+  if (video.readyState >= 2) {
+    const r = videoRect(); ctx.save(); ctx.globalAlpha = 0.22; ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, r.dx, r.dy, r.dw, r.dh); ctx.restore(); ctx.globalAlpha = 1;
+  }
+  // spotlights
+  SECTIONS.forEach((s, i) => {
+    const p = secPos(i), a = 0.08 + game.spot[i] * 0.35;
+    const lg = ctx.createLinearGradient(0, 0, 0, p.y + 120 * S); lg.addColorStop(0, `rgba(255,244,200,${a * 0.3})`); lg.addColorStop(1, `rgba(255,244,200,${a})`);
+    ctx.fillStyle = lg; ctx.beginPath(); ctx.moveTo(p.x - 30 * S, 0); ctx.lineTo(p.x + 30 * S, 0); ctx.lineTo(p.x + 170 * S, p.y + 130 * S); ctx.lineTo(p.x - 170 * S, p.y + 130 * S); ctx.fill();
+  });
+  // curtains + valance
+  for (const side of [0, 1]) {
+    ctx.save(); if (side) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+    const cg = ctx.createLinearGradient(0, 0, W * 0.09, 0); cg.addColorStop(0, "#7a0f1f"); cg.addColorStop(0.5, "#c92a2a"); cg.addColorStop(1, "#7a0f1f");
+    ctx.fillStyle = cg; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(W * 0.11, 0); ctx.quadraticCurveTo(W * 0.05, H * 0.5, W * 0.08, H); ctx.lineTo(0, H); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = "#c92a2a"; ctx.fillRect(0, 0, W, H * 0.06);
+  ctx.fillStyle = "#fcc419"; ctx.fillRect(0, H * 0.06, W, 8 * S);
+}
+function drawBand() {
+  const beatPhase = game.pos - Math.floor(game.pos);
+  SECTIONS.forEach((s, i) => {
+    const p = secPos(i), lit = game.spot[i];
+    const bob = game.playing ? Math.abs(Math.sin(beatPhase * Math.PI)) * (14 + 20 * game.loud) * S : 0;
+    const size = (90 + lit * 30) * S;
+    const n = s.band.length;
+    s.band.forEach((a, j) => {
+      const x = p.x + (j - (n - 1) / 2) * size * 0.85, y = p.y + (j % 2) * 25 * S - (j % 2 ? bob * 0.6 : bob);
+      emoji(a, x, y, size);
+      emoji(s.icon, x + size * 0.3, y + size * 0.45, size * 0.55);
+    });
+    txt(s.name, p.x, p.y + 140 * S, 34, lit > 0.5 ? s.color : "rgba(255,255,255,.75)");
+  });
+}
+function drawBatons() {
+  const cols = ["#ff8787", "#74c0fc"];
+  kids.forEach((k, i) => {
+    if (!k || !k.present || k.trail.length < 2) return;
+    ctx.strokeStyle = cols[i % 2]; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.shadowColor = cols[i % 2]; ctx.shadowBlur = 20 * S;
+    for (let j = 1; j < k.trail.length; j++) {
+      ctx.globalAlpha = j / k.trail.length; ctx.lineWidth = (4 + j * 1.2) * S;
+      ctx.beginPath(); ctx.moveTo(k.trail[j - 1].x, k.trail[j - 1].y); ctx.lineTo(k.trail[j].x, k.trail[j].y); ctx.stroke();
+    }
+    ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    const tip = k.trail[k.trail.length - 1]; emoji("✨", tip.x, tip.y, 60 * S);
+  });
+}
+function meter(x, y, w, val, left, right, color, label) {
+  ctx.fillStyle = "rgba(0,0,0,.5)"; ctx.beginPath(); ctx.roundRect(x, y, w, 34 * S, 17 * S); ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, Math.max(34 * S, w * val), 34 * S, 17 * S); ctx.fill();
+  emoji(left, x - 32 * S, y + 17 * S, 44 * S); emoji(right, x + w + 32 * S, y + 17 * S, 44 * S);
+  txt(label, x + w / 2, y + 17 * S, 24);
+}
+function drawHUD() {
+  const song = SONGS[game.song];
+  txt(`${song.emoji} ${song.title}`, W / 2, H * 0.11, 52, "#ffe066");
+  txt(`⭐ ${game.stars}`, W * 0.12, H * 0.11, 64, "#ffd43b", "left");
+  // tempo + loudness meters
+  const tempoWord = game.bpm < 70 ? "Slooow" : game.bpm < 110 ? "Just right" : game.bpm < 140 ? "Speedy!" : "SUPER FAST!";
+  meter(W * 0.66, H * 0.085, W * 0.2, Math.min(1, (game.bpm - 40) / 140), "🐢", "🐇", "#63e6be", `${tempoWord} · ${Math.round(game.bpm)} bpm`);
+  const loudWord = game.loud < 0.42 ? "soft…" : game.loud < 0.72 ? "medium" : "LOUD!";
+  meter(W * 0.66, H * 0.085 + 50 * S, W * 0.2, game.loud, "🤫", "💥", "#ff922b", loudWord);
+  // progress
+  const px = W * 0.25, pw = W * 0.5, py = H - 40 * S;
+  ctx.fillStyle = "rgba(0,0,0,.5)"; ctx.beginPath(); ctx.roundRect(px, py - 8 * S, pw, 16 * S, 8 * S); ctx.fill();
+  ctx.fillStyle = "#ffd43b"; ctx.beginPath(); ctx.roundRect(px, py - 8 * S, Math.max(16 * S, pw * Math.min(1, game.pos / game.total)), 16 * S, 8 * S); ctx.fill();
+  emoji("🎼", px - 40 * S, py, 44 * S); emoji("👏", px + pw + 40 * S, py, 44 * S);
+
+  if (!game.playing) {
+    const pulse = 1 + Math.sin(performance.now() / 200) * 0.05;
+    txt(game.started ? "🎵 The orchestra is waiting… keep conducting!" : "🪄 Wave your arms up and down to start the music!", W / 2, H * 0.78, 58 * pulse, "#fff");
+  }
+  if (game.challenge) {
+    const c = game.challenge;
+    ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.beginPath(); ctx.roundRect(W * 0.2, H * 0.72, W * 0.6, 110 * S, 30 * S); ctx.fill();
+    ctx.fillStyle = "#ffd43b"; ctx.beginPath(); ctx.roundRect(W * 0.2, H * 0.72 + 100 * S, W * 0.6 * Math.min(1, c.hold / 1.5), 10 * S, 5 * S); ctx.fill();
+    txt(c.text, W / 2, H * 0.72 + 50 * S, 58, "#ffd43b");
+  }
+}
+function draw() {
+  drawStage();
+  drawBand();
+  for (const p of game.parts) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+    if (p.color) { ctx.fillStyle = p.color; ctx.font = `bold ${p.size * S}px serif`; ctx.textAlign = "center"; ctx.fillText(p.e, p.x, p.y); }
+    else emoji(p.e, p.x, p.y, 60 * S);
+  }
+  ctx.globalAlpha = 1;
+  drawBatons();
+  for (const p of game.popups) { ctx.globalAlpha = Math.min(1, p.life * 2); txt(p.text, p.x, p.y, p.size, p.color); }
+  ctx.globalAlpha = 1;
+  if (game.state === "play") drawHUD();
+  if (game.state === "bravo") {
+    for (let i = 0; i < 9; i++) emoji(["👏", "🙌", "😄"][i % 3], W * (0.1 + i * 0.1), H * 0.92 - Math.abs(Math.sin(performance.now() / 150 + i)) * 30 * S, 80 * S);
+    txt("👏 BRAVO, MAESTROS! 👏", W / 2, H * 0.22, 130, "#ffd43b");
+    txt(`⭐ ${game.stars} stars   ·   fastest: ${Math.round(game.maxBpm)} beats per minute!`, W / 2, H * 0.36, 55);
+  }
+  if (game.state === "menu") {
+    ctx.fillStyle = "rgba(20,7,13,.82)"; ctx.fillRect(0, 0, W, H);
+    txt("🎼 LITTLE MAESTRO 🎼", W / 2, H * 0.2, 130, "#ffd43b");
+    txt("🪄 Wave your arms up & down — the orchestra follows YOU!", W / 2, H * 0.33, 50);
+    txt("Fast arms = fast music · BIG arms = LOUD · tiny arms = soft · reach up to point at a section", W / 2, H * 0.41, 36, "#ffe066");
+    txt("🎄 Holiday songs", W * 0.27, H * 0.5, 40, "#ff8787"); txt("🎻 Classics", W * 0.73, H * 0.5, 40, "#74c0fc");
+    SONGS.forEach((s, i) => { const col = s.xmas ? 0 : 1, row = SONGS.filter((q, j) => j < i && !!q.xmas === !!s.xmas).length;
+      txt(`${i === game.song ? "▶ " : ""}${i + 1}. ${s.emoji} ${s.title}`, W * (col ? 0.73 : 0.27), H * (0.57 + row * 0.06), i === game.song ? 40 : 32, i === game.song ? "#8ce99a" : "rgba(255,255,255,.65)"); });
+    txt("(grown-ups: press 1–6 to pick a song)", W / 2, H * 0.75, 26, "rgba(255,255,255,.5)");
+    txt("🙌 Raise BOTH hands over your head to begin! 🙌", W / 2, H * 0.83, 56, "#8ce99a");
+    if (game.raise > 0) { ctx.strokeStyle = "#8ce99a"; ctx.lineWidth = 18 * S; ctx.beginPath(); ctx.arc(W / 2, H * 0.9, 45 * S, -1.57, -1.57 + game.raise / 1.2 * 6.283); ctx.stroke(); }
+  }
+  if (!AC || AC.state !== "running") txt("🔊 Click the screen once to turn on sound", W / 2, H - 90 * S, 34, "#ffe066");
+  if (status) txt(status, W / 2, H - 140 * S, 40, "#ffc9c9");
+}
+
+// =================== input & loop ===================
+let keyBeatLast = -9;
+addEventListener("keydown", e => {
+  audio();
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === "h" || e.key === "H") location.href = "index.html";
+  if (/^[1-6]$/.test(e.key) && game.state !== "play") { game.song = +e.key - 1; game.state = "menu"; }
+  if (e.key === "Enter" && game.state !== "play") startSong();
+  if (e.key === "Escape") game.state = "menu";
+  if (e.key === " ") { // tap tempo
+    e.preventDefault(); const t = now(), iv = t - keyBeatLast;
+    if (iv > 0.25 && iv < 2) game.bpm = game.bpm * 0.5 + (60 / iv) * 0.5;
+    keyBeatLast = t; conductorBeat(t, 1.4);
+  }
+  if (e.key === "ArrowUp") game.keyLoud = 0.9;
+  if (e.key === "ArrowDown") game.keyLoud = 0.3;
+  if (e.key === "ArrowRight") game.keyPoint = Math.min(3, game.keyPoint + 1);
+  if (e.key === "ArrowLeft") game.keyPoint = game.keyPoint - 1;
+});
+addEventListener("pointerdown", audio);
+
+let last = performance.now();
+function frame(nowMs) {
+  const dt = Math.min(0.05, (nowMs - last) / 1000); last = nowMs;
+  track(nowMs, dt); update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,919 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Santa's Sleigh Race</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050a1e; overflow: hidden; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #help { position: fixed; bottom: 6px; right: 10px; font-size: 12px; opacity: .45; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="help">F = fullscreen · M = music · V = voice on/off · C = photos on/off · Enter = race now (skip practice) · N = next practice step · R = end practice · H = game menu · no camera? P1: W/S fly, D shake, E present · P2: ↑/↓ fly, → shake, / present</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ======================= setup =======================
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+let W = 0, H = 0, S = 1;
+function resize() { W = canvas.width = innerWidth * devicePixelRatio; H = canvas.height = innerHeight * devicePixelRatio; S = H / 1080; }
+addEventListener("resize", resize); resize();
+
+let status = "Loading the body tracker…";
+let landmarker = null;
+(async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream; await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task", delegate: "GPU" },
+      runningMode: "VIDEO", numPoses: 2, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    status = "";
+  } catch (e) { status = "Couldn't start the camera: " + e.message; console.error(e); }
+})();
+
+// ======================= sound =======================
+let AC = null, master, musicGain, musicOn = true, voiceOn = true;
+function audio() {
+  if (!AC) {
+    AC = new AudioContext();
+    master = AC.createGain(); master.gain.value = 0.8; master.connect(AC.destination);
+    musicGain = AC.createGain(); musicGain.gain.value = 0.16; musicGain.connect(master);
+    startMusic();
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function tone(f, dur, type = "sine", vol = 0.3, slide = null, when = 0, dest = master) {
+  if (!AC) return;
+  const t = AC.currentTime + when, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol = 0.3, type = "lowpass", freq = 3000, when = 0, dest = master) {
+  if (!AC) return;
+  const t = AC.currentTime + when, b = AC.createBuffer(1, AC.sampleRate * dur, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2;
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = b; f.type = type; f.frequency.value = freq; g.gain.value = vol;
+  s.connect(f); f.connect(g); g.connect(dest); s.start(t);
+}
+const bells = (when = 0, vol = 0.08, dest = master) => { for (let i = 0; i < 3; i++) noise(0.1, vol, "bandpass", 7000 + i * 1100, when + i * 0.015, dest); };
+const sfx = {
+  drop: () => tone(700, 0.3, "triangle", 0.3, 250),
+  deliver: () => { [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.25, "triangle", 0.25, null, i * 0.07)); bells(0, 0.15); },
+  poof: () => noise(0.25, 0.25, "lowpass", 900),
+  bonk: () => { tone(180, 0.4, "triangle", 0.5, 60); noise(0.25, 0.3, "lowpass", 1200); },
+  whee: () => tone(500, 0.5, "sine", 0.3, 1400),
+  beep: hi => tone(hi ? 1046 : 523, hi ? 0.6 : 0.25, "square", 0.15),
+  fanfare: () => [523, 659, 784, 1047, 784, 1047].forEach((f, i) => tone(f, 0.35, "square", 0.13, null, i * 0.13)),
+  city: () => [659, 784, 1047].forEach((f, i) => tone(f, 0.3, "triangle", 0.2, null, i * 0.1)),
+};
+// Jingle Bells (public domain) on a loop, with sleigh bells
+const JB = "E4:1 E4:1 E4:2 E4:1 E4:1 E4:2 E4:1 G4:1 C4:1.5 D4:0.5 E4:4 F4:1 F4:1 F4:1.5 F4:0.5 F4:1 E4:1 E4:1 E4:0.5 E4:0.5 E4:1 D4:1 D4:1 E4:1 D4:2 G4:2 E4:1 E4:1 E4:2 E4:1 E4:1 E4:2 E4:1 G4:1 C4:1.5 D4:0.5 E4:4 F4:1 F4:1 F4:1.5 F4:0.5 F4:1 E4:1 E4:1 E4:0.5 E4:0.5 G4:1 G4:1 F4:1 D4:1 C4:4";
+const NOTE = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const hz = n => 440 * 2 ** ((12 * (+n[1] + 1) + NOTE[n[0]] - 69) / 12);
+const MEL = JB.split(" ").map(t => { const [n, d] = t.split(":"); return { f: hz(n), d: +d }; });
+const BASS = "C C C C C C C C F F C C G G G G C C C C C C C C F F C C G G C C".split(" ").map(c => ({ C: 131, F: 175, G: 196 })[c]);
+function startMusic() {
+  const beat = 60 / 150;
+  let i = 0, b = 0, next = AC.currentTime + 0.2, bassNext = next, k = 0;
+  setInterval(() => {
+    while (next < AC.currentTime + 0.3) {
+      const n = MEL[i];
+      if (musicOn) tone(n.f, n.d * beat * 0.9, "triangle", 0.35, null, next - AC.currentTime, musicGain);
+      next += n.d * beat; i = (i + 1) % MEL.length;
+    }
+    while (bassNext < AC.currentTime + 0.3) {
+      const w = bassNext - AC.currentTime;
+      if (musicOn) { tone(BASS[k % BASS.length] / 2, beat * 1.8, "sine", 0.5, null, w, musicGain); bells(w, 0.05, musicGain); bells(w + beat, 0.04, musicGain); }
+      bassNext += beat * 2; k++;
+    }
+  }, 50);
+}
+function say(text, pitch = 1.1) {
+  if (!voiceOn || !window.speechSynthesis) return;
+  try { const u = new SpeechSynthesisUtterance(text); u.rate = 1; u.pitch = pitch; speechSynthesis.speak(u); } catch (e) {}
+}
+
+// ======================= the trip =======================
+const CITY_LEN = 22;
+const CITIES = [
+  { name: "Bergamo, Italy", flag: "🇮🇹", hello: "Buon Natale!", say: "Welcome to Bergamo, Italy! Buon Natale!",
+    sky: ["#08163a", "#2c3f78"], wall: "#e3b46a", roof: "#b4512c", trim: "#7a3b1c", stone: "#cdb488",
+    gate: "Porta San Giacomo", tower: "Campanone", bridge: "Città Alta Walls" },
+  { name: "Ohio State, Columbus", flag: "🌰", hello: "O-H! I-O!", say: "Welcome to Ohio State! O, H! I, O!",
+    sky: ["#0a1030", "#3a2a55"], wall: "#9e3b2f", roof: "#4a4a4a", trim: "#bb0000", stone: "#a8a8a8",
+    gate: "Stadium Gate", tower: "Library Tower", bridge: "Olentangy River" },
+  { name: "Atlanta, Georgia", flag: "🍑", hello: "Merry Christmas, y'all!", say: "Welcome to Atlanta, Georgia! Merry Christmas, y'all!",
+    sky: ["#0b0f2e", "#40306a"], wall: "#f1ece0", roof: "#3d5a80", trim: "#ff9f43", stone: "#8d99ae",
+    gate: "Peachtree Arch", tower: "Skyscraper", bridge: "Downtown Bridge" },
+  { name: "Valencia, Spain", flag: "🇪🇸", hello: "¡Feliz Navidad!", say: "Welcome to Valencia, Spain! Feliz Navidad!",
+    sky: ["#071a3a", "#24507a"], wall: "#f7f3ea", roof: "#e07a3f", trim: "#2a6fb0", stone: "#d8c49a",
+    gate: "Torres de Serranos", tower: "El Micalet", bridge: "Assut de l'Or Bridge" },
+];
+const TRIP = CITY_LEN * CITIES.length;
+const GROUND = 0.93;
+const ZOOM = 0.6;                 // camera zoomed out: lots more sky and you can see further ahead
+const SL = 0.62;                  // sleigh size (smaller = easier to squeeze through)
+const SKY = -(1 / ZOOM - 1) + 0.1; // highest a sleigh can fly
+const LOW = 0.86;                 // lowest (over open ground)
+const mapY = h => SKY + h * (LOW - SKY); // 0..1 from the hands -> height in the world
+
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+let OBJS = [];
+function addHouses(x, ci, r, practice = false) {
+  for (let i = 0; i < 3; i++) {
+    const w = 0.5 + r() * 0.15, roof = 0.69 + r() * 0.07;
+    OBJS.push({ t: "house", x, w, roof, cx: x + w * (0.55 + r() * 0.2), ctop: roof - 0.11, city: ci, got: [false, false], practice });
+    x += w + 0.45;
+  }
+  return x;
+}
+// big, forgiving gaps: bridges are high (lots of room underneath), gates have tall openings, towers are short
+const mkBridge = (x, ci, practice = false) => ({ t: "bridge", x, w: 1.5, top: 0.27, bot: 0.34, city: ci, hit: [false, false], done: [false, false], practice });
+const mkTower = (x, ci, r, practice = false) => ({ t: "tower", x, w: 0.4, top: 0.47 + r() * 0.06, city: ci, hit: [false, false], done: [false, false], practice });
+const mkGate = (x, ci, practice = false) => ({ t: "gate", x, w: 0.75, top: 0.4, city: ci, hit: [false, false], done: [false, false], practice });
+function buildWorld() { // same course for both sleighs, so the race is fair
+  const r = rng(2026);
+  OBJS = [];
+  const pattern = ["houses", "bridge", "houses", "tower", "houses", "gate"];
+  CITIES.forEach((c, ci) => {
+    let x = ci * CITY_LEN + 3, k = 0;
+    while (x < (ci + 1) * CITY_LEN - 2.5) {
+      const type = pattern[k++ % pattern.length];
+      if (type === "houses") x = addHouses(x, ci, r) + 1.2;
+      else if (type === "bridge") { OBJS.push(mkBridge(x, ci)); x += 3.2; }
+      else if (type === "tower") { OBJS.push(mkTower(x, ci, r)); x += 2.4; }
+      else { OBJS.push(mkGate(x, ci)); x += 2.6; }
+    }
+  });
+}
+buildWorld();
+function floorAt(x) { // sleighs glide over rooftops automatically
+  let f = GROUND;
+  for (const o of OBJS) if (o.t === "house" && x + 0.45 * SL > o.x && x - 0.2 * SL < o.x + o.w) f = Math.min(f, o.roof - 0.02);
+  return f;
+}
+
+// ======================= body tracking =======================
+// Reins: hands UP = climb, hands DOWN = dive. Shake the reins = faster. CLAP = drop a present.
+let poses = [], ctrl = [];
+const tk = [];
+let lastVideoTime = -1;
+function track(now, dt) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  poses = (res.landmarks || []).map(l => l.map(p => ({ x: 1 - p.x, y: p.y, v: p.visibility ?? 1 }))).sort((a, b) => a[0].x - b[0].x);
+  ctrl = poses.map((p, i) => {
+    const t = tk[i] ||= { last: null, energy: 0, apart: 0, clapCool: 0, h: 0.5 };
+    const sw = Math.max(0.02, Math.hypot(p[11].x - p[12].x, p[11].y - p[12].y));
+    const shY = (p[11].y + p[12].y) / 2, hipY = (p[23].y + p[24].y) / 2;
+    const handY = (p[15].y + p[16].y) / 2;
+    const r = (hipY - handY) / Math.max(0.05, hipY - shY); // 0 = hands at hips, 1 = shoulders, ~1.8 = over head
+    t.h += (Math.max(0, Math.min(1, 0.85 - r * 0.42)) - t.h) * Math.min(1, dt * 8);
+    if (t.last && dt > 0) {
+      const e = (Math.abs(p[15].y - t.last[0]) + Math.abs(p[16].y - t.last[1])) / sw / dt;
+      t.energy += (e - t.energy) * Math.min(1, dt * 3);
+    }
+    t.last = [p[15].y, p[16].y];
+    const gap = Math.hypot(p[15].x - p[16].x, p[15].y - p[16].y) / sw;
+    t.clapCool -= dt;
+    if (gap > 1.4) t.apart = 0.6; else t.apart -= dt;
+    let clap = false;
+    if (gap < 0.45 && t.apart > 0 && t.clapCool <= 0) { clap = true; t.clapCool = 0.6; t.apart = 0; }
+    return { y: t.h, shake: Math.min(1, t.energy / 5), clap, handsUp: p[15].y < p[0].y && p[16].y < p[0].y, cx: p[0].x };
+  });
+}
+const keys = {};
+
+// ======================= game =======================
+const PLAYERS = [
+  { name: "Red Sleigh", color: "#e03131", dark: "#8a1c1c", light: "#ff8787" },
+  { name: "Green Sleigh", color: "#2f9e44", dark: "#1b5e2a", light: "#8ce99a" },
+];
+const game = { state: "title", t: 0, sleighs: [], gifts: [], parts: [], countdown: 0, raise: 0, finishOrder: [], overT: 0, cam: 0, schooled: false, school: null, bannerT: 0, bannerCity: -1, gradT: 0 };
+const flakes = Array.from({ length: 160 }, () => ({ x: Math.random(), y: Math.random(), s: 0.5 + Math.random(), d: Math.random() * 6 }));
+const starsBg = Array.from({ length: 90 }, () => ({ x: Math.random(), y: Math.random() * 0.6, s: Math.random() }));
+
+// ---- Flight School: one move at a time, with a coach showing how ----
+const STEPS = [
+  { key: "up", title: "Hands UP high! ⬆️", sub: "Lift the reins up to fly UP", say: "Put your hands up high to fly up!" },
+  { key: "down", title: "Hands DOWN low! ⬇️", sub: "Put the reins down to fly DOWN", say: "Now put your hands down low to fly down!" },
+  { key: "shake", title: "Shake the reins! 🦌💨", sub: "Wiggle your hands fast to go FASTER", say: "Shake the reins to make the reindeer go faster!" },
+  { key: "clap", title: "CLAP! 👏 Drop a present!", sub: "Clap your hands to drop a present", say: "Clap your hands to drop a present down the chimney!" },
+  { key: "under", title: "Fly UNDER the bridge! 🌉", sub: "Hands DOWN to go under", say: "Hands down! Fly under the bridge!" },
+  { key: "over", title: "Fly OVER the tower! 🗼", sub: "Hands UP to go over", say: "Hands up! Fly over the tower!" },
+];
+const PRAISE = ["Great job!", "Awesome!", "You got it!", "Super!", "Ho ho ho! Perfect!"];
+
+function makeSleighs(x) {
+  const cpu = poses.length < 2; // only one kid? an elf flies the green sleigh
+  return PLAYERS.map((p, i) => ({ i, x, y: 0.45, ty: 0.45, speed: 0, shake: 0, score: 0, gifts: 0, bonk: 0, spin: 0, city: -1, cpu: i === 1 && cpu, finished: false, popups: [], dropCool: 0, hold: 0, done: false }));
+}
+function startSchool() {
+  audio(); buildWorld();
+  game.sleighs = makeSleighs(-300);
+  Object.assign(game, { state: "school", gifts: [], cam: -300 - 0.45, school: { step: 0, t: 0, cheer: 0 } });
+  say("Welcome to Flight School! Let's practice!", 1.0);
+  setTimeout(beginStep, 2200);
+  game.school.t = -2.2;
+}
+function beginStep() {
+  const sc = game.school; if (!sc || game.state !== "school") return;
+  sc.t = 0; sc.cheer = 0;
+  game.sleighs.forEach(s => { s.done = s.cpu; s.hold = 0; });
+  OBJS = OBJS.filter(o => !o.practice);
+  spawnPractice();
+  say(STEPS[sc.step].say);
+}
+function spawnPractice() {
+  const key = STEPS[game.school.step].key, x = Math.min(...game.sleighs.map(s => s.x)) + 1.9;
+  if (key === "clap") addHouses(x - 0.8, 0, rng(7), true);
+  if (key === "under") OBJS.push(mkBridge(x, 0, true));
+  if (key === "over") OBJS.push(mkTower(x, 0, () => 0.3, true));
+}
+function startRace() {
+  audio(); buildWorld();
+  const startX = (+new URLSearchParams(location.search).get("city") || 0) * CITY_LEN; // e.g. sleigh.html?city=3 starts in Valencia
+  game.sleighs = makeSleighs(startX);
+  Object.assign(game, { state: "countdown", countdown: 3.99, gifts: [], finishOrder: [], overT: 0, overSnap: 0, cam: startX - 0.45, bannerT: 0, bannerCity: -1 });
+  racePhotos = 0;
+  say(game.sleighs[1].cpu ? "On Dasher! On Dancer! The elf is ready to race!" : "On Dasher! On Dancer! On Prancer and Vixen!", 1.0);
+}
+function popup(s, text, color = "#fff", size = 48) { s.popups.push({ text, color, size, life: 1.6, y: 0 }); }
+function burst(x, y, color, n) { for (let i = 0; i < n; i++) { const a = Math.random() * 6.28, v = 0.3 + Math.random() * 0.8; game.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.3, life: 1, color }); } }
+
+function cpuControl(s) { // the elf: dodge obstacles, aim for chimneys
+  let ty = 0.45, clap = false;
+  for (const o of OBJS) {
+    const d = o.x - s.x;
+    if (d < -o.w - 0.3 || d > 1.6) continue;
+    if (o.t === "bridge" || o.t === "gate") ty = 0.65;
+    else if (o.t === "tower") ty = Math.min(ty, o.top - 0.12);
+    else if (o.t === "house" && !o.got[1]) { ty = Math.min(ty, o.ctop - 0.1); if (o.cx - s.x > 0.05 && o.cx - s.x < 0.25 && Math.random() < 0.05) clap = true; }
+  }
+  return { y: ty, shake: 0.45, clap };
+}
+// gentle steering help: when an obstacle is right ahead, nudge the sleigh toward the gap
+function safeY(s) {
+  const nose = s.x + 0.45 * SL, tail = s.x - 0.2 * SL;
+  for (const o of OBJS) {
+    if (o.t === "house" || o.x - nose > 0.7 || o.x + o.w < tail) continue;
+    if (o.t === "bridge" && s.y > o.top - 0.06 && s.y < o.bot + 0.06) return s.y < (o.top + o.bot) / 2 ? o.top - 0.08 : o.bot + 0.08;
+    if (o.t === "gate" && s.y < o.top + 0.07) return o.top + 0.1;
+    if (o.t === "tower" && s.y > o.top - 0.07) return o.top - 0.1;
+  }
+  return null;
+}
+function moveSleigh(s, c, dt, target) {
+  s.shake += (c.shake - s.shake) * Math.min(1, dt * 3);
+  if (s.bonk > 0) { target *= 0.55; s.bonk -= dt; }
+  s.speed += (target - s.speed) * Math.min(1, dt * 2);
+  s.x += s.speed * dt;
+  s.ty = c.y;
+  s.y += (s.ty - s.y) * Math.min(1, dt * 4);
+  const sy = safeY(s); if (sy !== null) s.y += (sy - s.y) * Math.min(1, dt * 2.5);
+  s.y = Math.max(SKY, Math.min(floorAt(s.x) - 0.06 * SL - 0.01, s.y));
+  s.spin = Math.max(0, s.spin - dt);
+  s.dropCool -= dt;
+  if (c.clap && s.dropCool <= 0 && !s.finished) {
+    s.dropCool = 0.5;
+    game.gifts.push({ x: s.x - 0.03, y: s.y + 0.04, vx: s.speed * 0.6, vy: 0.1, owner: s.i, rot: 0, c: ["#e03131", "#f59f00", "#1c7ed6", "#ae3ec9", "#2f9e44"][Math.floor(Math.random() * 5)] });
+    sfx.drop();
+    return true;
+  }
+  return false;
+}
+function checkObstacles(s, scoring) { // returns "under" / "over" when an obstacle is cleared
+  const i = s.i, top = s.y - 0.07 * SL, bot = s.y + 0.06 * SL, nose = s.x + 0.45 * SL, tail = s.x - 0.2 * SL;
+  let cleared = null;
+  for (const o of OBJS) {
+    if (o.t === "house") continue;
+    if (nose > o.x && tail < o.x + o.w && s.bonk <= 0 && !o.hit[i]) {
+      const crash = o.t === "bridge" ? (top < o.bot && bot > o.top) : o.t === "gate" ? top < o.top : bot > o.top;
+      if (crash) {
+        o.hit[i] = true; s.bonk = 0.7; s.spin = 0.6; sfx.bonk(); burst(s.x + 0.1, s.y, "#fff", 14);
+        popup(s, o.t === "tower" ? "Oops! Hands UP ⬆️" : "Oops! Hands DOWN ⬇️", "#ffa8a8");
+      }
+    }
+    if (!o.done[i] && tail > o.x + o.w) {
+      o.done[i] = true;
+      if (!o.hit[i]) {
+        const under = o.t === "bridge" ? s.y > o.bot : o.t === "gate";
+        cleared = o.t === "tower" ? "over" : under ? "under" : "overbridge";
+        if (!scoring) { sfx.whee(); continue; }
+        const pts = o.t === "tower" ? 3 : under ? 5 : 2;
+        s.score += pts; sfx.whee();
+        if (under) snap(`🌉 Wheee! ${PLAYERS[i].name} flew under the ${o.t === "gate" ? CITIES[o.city].gate : CITIES[o.city].bridge}!`);
+        popup(s, o.t === "tower" ? `Over the ${CITIES[o.city].tower}! +${pts}` : under ? `Under the ${o.t === "gate" ? CITIES[o.city].gate : "bridge"}! +${pts}` : `Over the bridge +${pts}`, PLAYERS[i].light);
+      }
+    }
+  }
+  return cleared;
+}
+function updateGifts(dt, scoring) { // presents fall, drawn toward the nearest chimney (a little help for small hands)
+  for (const g of game.gifts) {
+    let best = null;
+    for (const o of OBJS) if (o.t === "house" && !o.got[g.owner] && Math.abs(o.cx - g.x) < 0.5) if (!best || Math.abs(o.cx - g.x) < Math.abs(best.cx - g.x)) best = o;
+    const pull = best ? (best.cx - g.x) * 3.5 : 0;
+    g.vy += 1.8 * dt; g.x += (g.vx * 0.3 + pull) * dt; g.y += g.vy * dt; g.rot += dt * 4;
+    const s = game.sleighs[g.owner];
+    if (best && g.y >= best.ctop && Math.abs(g.x - best.cx) < 0.12) {
+      best.got[g.owner] = true; g.dead = true;
+      sfx.deliver(); burst(best.cx, best.ctop, "#ffd43b", 25);
+      if (scoring) {
+        s.score += 10; s.gifts++;
+        snap(`🎁 ${PLAYERS[g.owner].name} delivered a present in ${CITIES[best.city].name}!`);
+        popup(s, ["DELIVERED! +10 🎁", "Down the chimney! +10", "HO HO HO! +10"][Math.floor(Math.random() * 3)], "#ffd43b", 56);
+        if (Math.random() < 0.3 && !speechSynthesis.speaking) say("Ho ho ho!", 0.5);
+      } else popup(s, "Down the chimney! 🎁", "#ffd43b", 56);
+    } else if (g.y >= floorAt(g.x) + 0.02) { g.dead = true; sfx.poof(); burst(g.x, g.y, "#fff", 8); }
+  }
+  game.gifts = game.gifts.filter(g => !g.dead);
+}
+function followCam(dt) {
+  const trail = Math.min(...game.sleighs.map(s => s.x));
+  for (const s of game.sleighs) if (s.x > trail + 1.7) s.x = trail + 1.7; // keep both sleighs on screen
+  game.cam += (trail - 0.45 - game.cam) * Math.min(1, dt * 3);
+}
+
+function update(dt) {
+  game.t += dt;
+  if (game.state === "over" && game.overSnap > 0) { game.overSnap -= dt; if (game.overSnap <= 0) { const [a, b] = game.sleighs; snap(a.score === b.score ? "🎄 It's a tie! Everyone's on the nice list!" : `🏆 ${PLAYERS[a.score > b.score ? 0 : 1].name} wins! Everyone's on the nice list!`, true); } }
+  for (const f of flakes) { f.y += f.s * 0.06 * dt; f.d += dt; if (f.y > 1) { f.y = 0; f.x = Math.random(); } }
+  for (const p of game.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 1.5 * dt; p.life -= dt * 1.2; }
+  game.parts = game.parts.filter(p => p.life > 0);
+  for (const s of game.sleighs) { for (const p of s.popups) { p.life -= dt; p.y += dt * 0.12; } s.popups = s.popups.filter(p => p.life > 0); }
+  game.bannerT = Math.max(0, game.bannerT - dt);
+
+  if (game.state === "title" || game.state === "over") {
+    const up = ctrl.some(c => c.handsUp);
+    game.raise = up ? game.raise + dt : Math.max(0, game.raise - dt * 2);
+    if (game.raise > 1.2) { game.raise = 0; game.schooled ? startRace() : startSchool(); }
+    return;
+  }
+
+  // who controls which sleigh: left kid = red, right kid = green
+  const inputs = game.sleighs.map((s, i) => {
+    let c = null;
+    if (s.cpu) c = cpuControl(s);
+    else if (ctrl.length >= 2) c = { ...ctrl[i], y: mapY(ctrl[i].y) };
+    else if (ctrl.length === 1) c = { ...ctrl[0], y: mapY(ctrl[0].y) };
+    c = c ? { ...c } : { y: s.ty, shake: 0, clap: false };
+    const kb = i === 0 ? { up: "w", down: "s", go: "d" } : { up: "ArrowUp", down: "ArrowDown", go: "ArrowRight" };
+    if (keys[kb.up] || keys[kb.up.toUpperCase()]) c.y = Math.max(SKY, s.ty - 1.4 * dt);
+    if (keys[kb.down] || keys[kb.down.toUpperCase()]) c.y = Math.min(LOW, s.ty + 1.4 * dt);
+    if (keys[kb.go] || keys[kb.go.toUpperCase()]) c.shake = 1;
+    if (keys["drop" + i]) { c.clap = true; keys["drop" + i] = false; }
+    return c;
+  });
+
+  if (game.state === "school") {
+    const sc = game.school, st = STEPS[Math.max(0, sc.step)];
+    sc.t += dt;
+    game.sleighs.forEach((s, i) => {
+      const dropped = moveSleigh(s, inputs[i], dt, 0.45 + 0.4 * s.shake);
+      const cleared = checkObstacles(s, false);
+      if (s.done || sc.t < 0.8) return;
+      let ok = false;
+      if (st.key === "up") ok = s.y < SKY + 0.35;
+      if (st.key === "down") ok = s.y > 0.62;
+      if (st.key === "shake") ok = s.shake > 0.55;
+      s.hold = ok ? s.hold + dt : Math.max(0, s.hold - dt * 0.5);
+      const need = st.key === "shake" ? 1.0 : 0.6;
+      if (s.hold > need || (st.key === "clap" && dropped) || (st.key === "under" && cleared === "under") || (st.key === "over" && cleared === "over")) {
+        s.done = true; sfx.deliver(); popup(s, "✅ YES! You did it!", "#8ce99a", 56); burst(s.x, s.y, PLAYERS[i].light, 20);
+      }
+    });
+    updateGifts(dt, false);
+    // practice obstacle flew past and someone still needs a try? send another one
+    if (["clap", "under", "over"].includes(st.key) && sc.cheer === 0) {
+      const trail = Math.min(...game.sleighs.map(s => s.x));
+      if (!OBJS.some(o => o.practice && o.x + o.w > trail - 0.3)) spawnPractice();
+    }
+    if (sc.cheer === 0 && (game.sleighs.every(s => s.done) || sc.t > 25)) {
+      sc.cheer = 2.2;
+      say(sc.t > 25 && !game.sleighs.every(s => s.done) ? "Good try! Let's do the next one!" : PRAISE[Math.floor(Math.random() * PRAISE.length)]);
+    }
+    if (sc.cheer > 0) {
+      sc.cheer -= dt;
+      if (sc.cheer <= 0) {
+        if (sc.step + 1 < STEPS.length) { sc.step++; beginStep(); }
+        else { game.schooled = true; game.state = "graduate"; game.gradT = 4; OBJS = OBJS.filter(o => !o.practice); snap("🎓 Flight School graduates! Ready to race!", true); say("You did it! You're ready to race! Ho ho ho!"); }
+      }
+    }
+    followCam(dt);
+    return;
+  }
+  if (game.state === "graduate") {
+    game.gradT -= dt;
+    game.sleighs.forEach((s, i) => moveSleigh(s, inputs[i], dt, 0.5));
+    followCam(dt);
+    if (game.gradT <= 0) startRace();
+    return;
+  }
+  if (game.state === "countdown") {
+    const before = Math.ceil(game.countdown);
+    game.countdown -= dt;
+    const n = Math.ceil(game.countdown);
+    if (n !== before) sfx.beep(n === 0);
+    game.sleighs.forEach((s, i) => { s.ty = inputs[i].y; s.y += (s.ty - s.y) * Math.min(1, dt * 4); s.y = Math.max(SKY, Math.min(LOW, s.y)); s.shake = inputs[i].shake; });
+    if (game.countdown <= 0) { game.state = "race"; snap(`🛷 Takeoff! Next stop: ${CITIES[Math.min(3, Math.floor(game.sleighs[0].x / CITY_LEN))].name}!`, true); }
+    return;
+  }
+
+  // ---- race (slower and gentler than before) ----
+  const lead = Math.max(...game.sleighs.map(s => s.x));
+  game.sleighs.forEach((s, i) => {
+    const catchUp = Math.min(0.35, (lead - s.x) * 0.15);
+    moveSleigh(s, inputs[i], dt, s.finished ? 0.35 : 0.6 + 0.5 * s.shake + catchUp);
+    checkObstacles(s, true);
+    if (!s.finished && s.x >= TRIP) {
+      s.finished = true; game.finishOrder.push(i);
+      if (game.finishOrder.length === 1) { s.score += 20; popup(s, "FIRST TO FINISH! +20 🏁", "#ffd43b", 60); snap(`🏁 ${PLAYERS[i].name} reached the finish line first!`, true); }
+      else popup(s, "FINISHED! 🏁", "#ffd43b", 60);
+      sfx.fanfare();
+    }
+  });
+  // new city: one banner + one greeting for everybody
+  const ci = Math.min(CITIES.length - 1, Math.floor(Math.max(0, lead) / CITY_LEN));
+  if (ci !== game.bannerCity) {
+    game.bannerCity = ci; game.bannerT = 3.5; sfx.city(); say(CITIES[ci].say);
+    if (ci > 0) snap(`${CITIES[ci].flag} Welcome to ${CITIES[ci].name}! ${CITIES[ci].hello}`);
+  }
+  updateGifts(dt, true);
+  followCam(dt);
+
+  if (game.finishOrder.length) game.overT += dt;
+  if (game.sleighs.every(s => s.finished) || game.overT > 10) {
+    game.state = "over"; sfx.fanfare(); game.overSnap = 2.5; // a celebration photo on the results screen
+    const [a, b] = game.sleighs;
+    const win = a.score === b.score ? -1 : a.score > b.score ? 0 : 1;
+    say(win < 0 ? "It's a tie! Both of you are on the nice list!" : `The ${PLAYERS[win].name} wins! Everybody is on the nice list! Ho ho ho!`);
+  }
+}
+
+// ======================= photo booth =======================
+// Secret candid photos at the best moments, with a Santa hat / reindeer antlers drawn on the kids.
+// Nothing shows on screen and nothing makes a sound, so play isn't interrupted.
+// Photos are stored only in this browser on this computer (IndexedDB) - open photos.html from the menu to see them.
+let photosOn = true, lastSnap = -99, racePhotos = 0;
+function photoDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("wiggle-photos", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("photos", { keyPath: "id", autoIncrement: true });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function storePhoto(rec) { try { const db = await photoDB(); db.transaction("photos", "readwrite").objectStore("photos").add(rec); } catch (e) { console.warn("photo not saved", e); } }
+function costume(x, p, i, M) {
+  if (!p[0] || p[0].v < 0.5) return;
+  const nose = M(p[0]), ls = M(p[11]), rs = M(p[12]), e1 = M(p[2]), e2 = M(p[5]);
+  const sw = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+  let a = Math.atan2(e2.y - e1.y, e2.x - e1.x); if (Math.abs(a) > Math.PI / 2) a += Math.PI;
+  x.save();
+  if (i === 0) { // Santa hat
+    x.translate(nose.x, nose.y - sw * 0.5); x.rotate(a);
+    const w = sw * 0.95;
+    x.fillStyle = "#d62828"; x.beginPath(); x.moveTo(-w / 2, 0); x.quadraticCurveTo(-w * 0.1, -w * 1.1, w * 0.5, -w * 0.8); x.quadraticCurveTo(w * 0.2, -w * 0.5, w / 2, 0); x.fill();
+    x.fillStyle = "#fff"; x.beginPath(); x.roundRect(-w * 0.58, -w * 0.1, w * 1.16, w * 0.2, w * 0.1); x.fill();
+    x.beginPath(); x.arc(w * 0.5, -w * 0.8, w * 0.12, 0, 7); x.fill();
+  } else { // reindeer antlers + shiny red nose
+    x.save(); x.translate(nose.x, nose.y - sw * 0.6); x.rotate(a);
+    x.strokeStyle = "#8b5a2b"; x.lineCap = "round"; x.lineWidth = Math.max(3, sw * 0.06);
+    for (const d of [-1, 1]) {
+      x.beginPath(); x.moveTo(d * sw * 0.15, 0); x.lineTo(d * sw * 0.32, -sw * 0.55);
+      x.moveTo(d * sw * 0.22, -sw * 0.22); x.lineTo(d * sw * 0.42, -sw * 0.3);
+      x.moveTo(d * sw * 0.28, -sw * 0.4); x.lineTo(d * sw * 0.18, -sw * 0.62); x.stroke();
+    }
+    x.restore();
+    x.fillStyle = "#ff2d2d"; x.shadowColor = "#ff2d2d"; x.shadowBlur = sw * 0.3;
+    x.beginPath(); x.arc(nose.x, nose.y, Math.max(3, sw * 0.08), 0, 7); x.fill();
+  }
+  x.restore();
+}
+function snap(caption, force = false) {
+  if (!photosOn || video.readyState < 2) return;
+  const t = performance.now() / 1000;
+  if (!force && (t - lastSnap < 5 || racePhotos >= 30)) return; // at most one photo every 5 seconds
+  lastSnap = t; racePhotos++;
+  const PW = 1280, PH = 720, c = document.createElement("canvas"); c.width = PW; c.height = PH;
+  const x = c.getContext("2d");
+  const vw = video.videoWidth, vh = video.videoHeight, sc = Math.max(PW / vw, PH / vh), dw = vw * sc, dh = vh * sc, dx = (PW - dw) / 2, dy = (PH - dh) / 2;
+  x.save(); x.translate(PW, 0); x.scale(-1, 1); x.drawImage(video, dx, dy, dw, dh); x.restore();
+  const M = q => ({ x: dx + q.x * dw, y: dy + q.y * dh });
+  poses.forEach((p, i) => costume(x, p, i, M));
+  // holiday frame
+  x.lineWidth = 28; x.strokeStyle = "#fff"; x.strokeRect(14, 14, PW - 28, PH - 28);
+  x.setLineDash([36, 36]); x.strokeStyle = "#d62828"; x.strokeRect(14, 14, PW - 28, PH - 28); x.setLineDash([]);
+  x.font = "bold 34px 'Arial Rounded MT Bold','Trebuchet MS',sans-serif"; x.textBaseline = "middle";
+  const pill = (t, cx, cy, bg, fg) => { const w = x.measureText(t).width + 44; x.fillStyle = bg; x.beginPath(); x.roundRect(cx - w / 2, cy - 30, w, 60, 30); x.fill(); x.fillStyle = fg; x.textAlign = "center"; x.fillText(t, cx, cy + 2); };
+  pill("🎅 Santa's Sleigh Race 🦌", PW / 2, 62, "rgba(214,40,40,.92)", "#fff");
+  x.font = "bold 28px 'Arial Rounded MT Bold','Trebuchet MS',sans-serif";
+  pill(caption, PW / 2, PH - 100, "rgba(255,255,255,.92)", "#1b1b1b");
+  x.font = "20px 'Arial Rounded MT Bold','Trebuchet MS',sans-serif";
+  pill(new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }), PW / 2, PH - 48, "rgba(0,0,0,.55)", "#fff");
+  x.font = "64px serif"; x.textAlign = "center"; x.fillText("🎄", 80, 90); x.fillText("❄️", PW - 80, 90);
+  c.toBlob(blob => blob && storePhoto({ blob, caption, game: "Santa's Sleigh Race", time: Date.now() }), "image/jpeg", 0.9);
+}
+
+// ======================= drawing helpers =======================
+let VX = 0, VY = 0, VH = 1, CAM = 0, VTOP = 0; // current view: VH = size of one world unit on screen
+const px = x => VX + (x - CAM) * VH;
+const py = y => VY + y * VH;
+function txt(t, x, y, size, color = "#fff", align = "center") {
+  ctx.font = `bold ${size * S}px "Arial Rounded MT Bold", "Trebuchet MS", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  ctx.lineWidth = size * S * 0.16; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.strokeText(t, x, y);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function emoji(e, x, y, size) { ctx.font = `${size}px serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(e, x, y); }
+function fill(c) { ctx.fillStyle = c; }
+function R(x, y, w, h, c) { fill(c); ctx.fillRect(x, y, w, h); }
+function lights(x0, y0, x1, y1, n) { // twinkling Christmas lights
+  const cols = ["#ff6b6b", "#ffd43b", "#69db7c", "#74c0fc", "#f783ac"];
+  for (let k = 0; k <= n; k++) { const t = k / n; fill(cols[(k + Math.floor(game.t * 3)) % 5]); ctx.beginPath(); ctx.arc(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + Math.sin(t * Math.PI) * 4 * S, 4 * S, 0, 7); ctx.fill(); }
+}
+function label(t, x, y) { txt(t, x, y, 20, "rgba(255,255,255,.8)"); }
+
+// ---- far-away city skylines (parallax), one per city ----
+function skyline(ci, off) {
+  const u = VH * 0.75, b = VY + VH * 0.93; // far away, so a bit smaller
+  ctx.save();
+  ctx.translate(off, 0);
+  if (ci === 0) { // Bergamo: Città Alta on its hill, Venetian walls, Campanone, domes, funicular
+    fill("#1d2547"); ctx.beginPath(); ctx.ellipse(1.6 * u, b + 0.12 * u, 1.7 * u, 0.5 * u, 0, Math.PI, 0); ctx.fill();
+    fill("#8c7a58"); ctx.beginPath(); ctx.moveTo(0.3 * u, b - 0.06 * u); ctx.quadraticCurveTo(1.6 * u, b - 0.42 * u, 2.9 * u, b - 0.06 * u); ctx.lineTo(2.9 * u, b - 0.01 * u); ctx.quadraticCurveTo(1.6 * u, b - 0.36 * u, 0.3 * u, b - 0.01 * u); ctx.fill();
+    for (let k = 0; k < 9; k++) { const x = (0.9 + k * 0.17) * u, h = (0.08 + (k * 37 % 5) * 0.015) * u; R(x, b - 0.36 * u - h, 0.15 * u, h + 0.05 * u, "#c9a46b"); R(x + 0.04 * u, b - 0.33 * u - h, 0.03 * u, 0.03 * u, "#ffe8a3"); }
+    R(1.55 * u, b - 0.78 * u, 0.1 * u, 0.4 * u, "#b38f5c"); R(1.53 * u, b - 0.8 * u, 0.14 * u, 0.04 * u, "#8a6b43"); R(1.58 * u, b - 0.7 * u, 0.04 * u, 0.06 * u, "#ffe8a3");
+    fill("#9aa7b8"); ctx.beginPath(); ctx.arc(2.05 * u, b - 0.47 * u, 0.09 * u, Math.PI, 0); ctx.fill(); R(2.04 * u, b - 0.6 * u, 0.02 * u, 0.05 * u, "#9aa7b8");
+    fill("#9aa7b8"); ctx.beginPath(); ctx.arc(1.25 * u, b - 0.46 * u, 0.06 * u, Math.PI, 0); ctx.fill();
+    ctx.strokeStyle = "#555"; ctx.lineWidth = 3 * S; ctx.beginPath(); ctx.moveTo(0.35 * u, b); ctx.lineTo(0.85 * u, b - 0.3 * u); ctx.stroke();
+    R(0.55 * u, b - 0.16 * u, 0.07 * u, 0.04 * u, "#e03131");
+    label("Città Alta", 1.6 * u, b - 0.88 * u);
+  } else if (ci === 1) { // Ohio State: the Horseshoe stadium, buckeye trees, Mirror Lake
+    fill("#8e8e93"); ctx.beginPath(); ctx.roundRect(0.4 * u, b - 0.34 * u, 1.8 * u, 0.34 * u, 0.06 * u); ctx.fill();
+    fill("#6c6c70"); for (let k = 0; k < 11; k++) { ctx.beginPath(); ctx.roundRect((0.5 + k * 0.155) * u, b - 0.24 * u, 0.09 * u, 0.24 * u, [0.045 * u, 0.045 * u, 0, 0]); ctx.fill(); }
+    fill("#a5a5aa"); ctx.beginPath(); ctx.arc(1.3 * u, b - 0.34 * u, 0.22 * u, Math.PI, 0); ctx.fill();
+    txt("O-H-I-O", 1.3 * u, b - 0.43 * u, 34, "#bb0000");
+    for (const fx of [0.5, 2.1]) { R(fx * u, b - 0.55 * u, 0.012 * u, 0.22 * u, "#ccc"); R(fx * u + 0.012 * u, b - 0.55 * u, 0.12 * u, 0.07 * u, "#bb0000"); R(fx * u + 0.012 * u, b - 0.48 * u, 0.12 * u, 0.02 * u, "#999"); }
+    label("Ohio Stadium", 1.3 * u, b - 0.66 * u);
+    fill("#3d6fa8"); ctx.beginPath(); ctx.ellipse(2.75 * u, b - 0.01 * u, 0.32 * u, 0.04 * u, 0, 0, 7); ctx.fill();
+    for (const tx of [2.45, 3.05, 3.3]) { R(tx * u, b - 0.14 * u, 0.03 * u, 0.14 * u, "#5b3a1e"); fill("#2b6b2f"); ctx.beginPath(); ctx.arc(tx * u + 0.015 * u, b - 0.22 * u, 0.12 * u, 0, 7); ctx.fill(); fill("#6b3e1f"); for (let k = 0; k < 4; k++) { ctx.beginPath(); ctx.arc(tx * u + (k - 1.5) * 0.05 * u, b - 0.22 * u + (k % 2) * 0.04 * u, 0.018 * u, 0, 7); ctx.fill(); } }
+  } else if (ci === 2) { // Atlanta: skyline with a gold-topped tower, Ferris wheel, a giant peach
+    const hs = [0.35, 0.5, 0.42, 0.6, 0.3, 0.45];
+    hs.forEach((h, k) => { R((0.2 + k * 0.23) * u, b - h * u, 0.18 * u, h * u, "#2b2f4a"); for (let j = 0; j < 6; j++) if ((k + j) % 3) R((0.24 + k * 0.23) * u, b - h * u + (0.05 + j * 0.05) * u, 0.03 * u, 0.02 * u, "#ffe8a3"); });
+    R(1.6 * u, b - 0.78 * u, 0.16 * u, 0.78 * u, "#353b5c");
+    fill("#f5c542"); ctx.beginPath(); ctx.moveTo(1.6 * u, b - 0.78 * u); ctx.lineTo(1.68 * u, b - 0.95 * u); ctx.lineTo(1.76 * u, b - 0.78 * u); ctx.fill(); R(1.675 * u, b - 1.02 * u, 0.01 * u, 0.08 * u, "#f5c542");
+    fill("#3e4466"); ctx.beginPath(); ctx.roundRect(1.25 * u, b - 0.62 * u, 0.13 * u, 0.62 * u, [0.065 * u, 0.065 * u, 0, 0]); ctx.fill();
+    const wx = 2.5 * u, wy = b - 0.33 * u, wr = 0.26 * u;
+    ctx.strokeStyle = "#dee2e6"; ctx.lineWidth = 3 * S; ctx.beginPath(); ctx.arc(wx, wy, wr, 0, 7); ctx.stroke();
+    for (let k = 0; k < 12; k++) { const a = k / 12 * 6.283 + game.t * 0.3; ctx.beginPath(); ctx.moveTo(wx, wy); ctx.lineTo(wx + Math.cos(a) * wr, wy + Math.sin(a) * wr); ctx.stroke(); fill(["#ff6b6b", "#ffd43b", "#74c0fc"][k % 3]); ctx.fillRect(wx + Math.cos(a) * wr - 6 * S, wy + Math.sin(a) * wr - 6 * S, 12 * S, 12 * S); }
+    ctx.beginPath(); ctx.moveTo(wx, wy); ctx.lineTo(wx - 0.12 * u, b); ctx.moveTo(wx, wy); ctx.lineTo(wx + 0.12 * u, b); ctx.stroke();
+    label("SkyView", wx, wy - wr - 0.06 * u);
+    fill("#ff9f43"); ctx.beginPath(); ctx.arc(3.2 * u, b - 0.11 * u, 0.11 * u, 0, 7); ctx.fill(); fill("#4caf50"); ctx.beginPath(); ctx.ellipse(3.25 * u, b - 0.23 * u, 0.05 * u, 0.02 * u, -0.5, 0, 7); ctx.fill();
+  } else { // Valencia: City of Arts and Sciences (Hemisfèric "eye" + shell opera house), palms, orange trees
+    fill("#4a90c2"); ctx.fillRect(0.3 * u, b - 0.03 * u, 2.6 * u, 0.03 * u);
+    fill("#f1f3f5"); ctx.beginPath(); ctx.ellipse(0.9 * u, b - 0.1 * u, 0.42 * u, 0.1 * u, 0, Math.PI, 0); ctx.fill();
+    fill("#c5d8ea"); ctx.beginPath(); ctx.ellipse(0.9 * u, b - 0.1 * u, 0.42 * u, 0.04 * u, 0, 0, Math.PI); ctx.fill();
+    fill("#4a90c2"); ctx.beginPath(); ctx.ellipse(0.9 * u, b - 0.13 * u, 0.1 * u, 0.06 * u, 0, 0, 7); ctx.fill();
+    label("Hemisfèric", 0.9 * u, b - 0.28 * u);
+    fill("#f8f9fa"); ctx.beginPath(); ctx.moveTo(1.7 * u, b - 0.02 * u); ctx.quadraticCurveTo(1.75 * u, b - 0.5 * u, 2.25 * u, b - 0.45 * u); ctx.quadraticCurveTo(2.5 * u, b - 0.3 * u, 2.4 * u, b - 0.02 * u); ctx.fill();
+    ctx.strokeStyle = "#e9ecef"; ctx.lineWidth = 10 * S; ctx.beginPath(); ctx.moveTo(1.75 * u, b - 0.3 * u); ctx.quadraticCurveTo(2.1 * u, b - 0.75 * u, 2.6 * u, b - 0.42 * u); ctx.stroke();
+    label("Palau de les Arts", 2.1 * u, b - 0.8 * u);
+    for (const tx of [0.25, 1.5, 2.85]) { ctx.strokeStyle = "#7a5230"; ctx.lineWidth = 6 * S; ctx.beginPath(); ctx.moveTo(tx * u, b); ctx.quadraticCurveTo(tx * u + 0.03 * u, b - 0.2 * u, tx * u, b - 0.32 * u); ctx.stroke(); fill("#2f9e44"); for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.ellipse(tx * u + Math.cos(k * 1.26) * 0.07 * u, b - 0.32 * u + Math.sin(k * 1.26) * 0.02 * u, 0.08 * u, 0.02 * u, k * 1.26, 0, 7); ctx.fill(); } }
+    for (const tx of [3.15, 3.4]) { fill("#2b8a3e"); ctx.beginPath(); ctx.arc(tx * u, b - 0.1 * u, 0.09 * u, 0, 7); ctx.fill(); fill("#ff922b"); for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.arc(tx * u + Math.cos(k * 2) * 0.05 * u, b - 0.1 * u + Math.sin(k * 2) * 0.05 * u, 0.017 * u, 0, 7); ctx.fill(); } }
+  }
+  ctx.restore();
+}
+
+// ---- things on the course ----
+function drawHouse(o) {
+  const c = CITIES[o.city], x = px(o.x), w = o.w * VH, top = py(o.roof), base = py(GROUND);
+  R(x, top, w, base - top, c.wall);
+  // windows glowing
+  for (let k = 0; k < 2; k++) R(x + w * (0.18 + k * 0.45), top + (base - top) * 0.3, w * 0.2, (base - top) * 0.25, "#ffd86b");
+  R(x + w * 0.4, base - (base - top) * 0.4, w * 0.2, (base - top) * 0.4, c.trim);
+  // roof
+  fill(c.roof); ctx.beginPath(); ctx.moveTo(x - w * 0.08, top + 2); ctx.lineTo(x + w / 2, top - 0.07 * VH); ctx.lineTo(x + w * 1.08, top + 2); ctx.fill();
+  fill("#fff"); ctx.fillRect(x - w * 0.08, top - 2 * S, w * 1.16, 5 * S); // snow
+  lights(x - w * 0.05, top + 4 * S, x + w * 1.05, top + 4 * S, 7);
+  // chimney
+  const cx = px(o.cx), cw = 0.09 * VH;
+  R(cx - cw / 2, py(o.ctop), cw, top - py(o.ctop) + 4, "#a8432c");
+  R(cx - cw / 2 - 3 * S, py(o.ctop) - 4 * S, cw + 6 * S, 8 * S, "#fff");
+  [0, 1].forEach(k => { if (o.got[k]) { fill(PLAYERS[k].color); ctx.beginPath(); ctx.arc(cx + (k ? 1 : -1) * 0.035 * VH, py(o.ctop) - 0.025 * VH, 0.018 * VH, 0, 7); ctx.fill(); } });
+  if (o.got[0] && o.got[1]) emoji("🎁", cx, py(o.ctop) - 0.07 * VH, 0.07 * VH);
+  else { ctx.globalAlpha = 0.6 + Math.sin(game.t * 6) * 0.3; emoji("⬇️", cx, py(o.ctop) - 0.07 * VH, 0.06 * VH); ctx.globalAlpha = 1; }
+  // wreath
+  emoji("🎄", x + w * 0.1, base - 0.04 * VH, 0.07 * VH);
+}
+function drawBridge(o) {
+  const c = CITIES[o.city], x = px(o.x), w = o.w * VH, t = py(o.top), b = py(o.bot), g = py(GROUND);
+  fill("#3d6fa8"); ctx.fillRect(x - 0.3 * VH, g - 0.02 * VH, w + 0.6 * VH, VY + VH - g + 0.02 * VH); // river
+  if (o.city === 3) { // white harp bridge with cables
+    R(x, t, w, b - t, "#f1f3f5");
+    const pyl = x + w * 0.3; R(pyl - 6 * S, py(0.05), 12 * S, g - py(0.05), "#e9ecef");
+    ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 2 * S; for (let k = 1; k < 9; k++) { ctx.beginPath(); ctx.moveTo(pyl, py(0.05) + k * 6 * S); ctx.lineTo(pyl + w * 0.08 * k, t); ctx.stroke(); }
+  } else if (o.city === 2) { // steel truss
+    R(x, t, w, b - t, "#5c677d"); ctx.strokeStyle = "#8d99ae"; ctx.lineWidth = 3 * S;
+    for (let k = 0; k < 8; k++) { ctx.beginPath(); ctx.moveTo(x + w * k / 8, b); ctx.lineTo(x + w * (k + 0.5) / 8, t - 0.06 * VH); ctx.lineTo(x + w * (k + 1) / 8, b); ctx.stroke(); }
+    ctx.beginPath(); ctx.moveTo(x, t - 0.06 * VH); ctx.lineTo(x + w, t - 0.06 * VH); ctx.stroke();
+  } else { // stone arches
+    R(x, t, w, b - t, c.stone); fill("#00000030"); ctx.fillRect(x, b - 6 * S, w, 6 * S);
+    for (let k = 0; k < 3; k++) { R(x + w * (k * 0.45), b, 0.06 * VH, g - b, c.stone); }
+  }
+  R(x + w - 0.06 * VH, b, 0.06 * VH, g - b, c.stone);
+  lights(x, t, x + w, t, 14);
+  label(c.bridge, x + w / 2, b + 0.05 * VH);
+}
+function drawTower(o) {
+  const c = CITIES[o.city], x = px(o.x), w = o.w * VH, t = py(o.top), g = py(GROUND);
+  if (o.city === 2) { // skyscraper with a spire
+    R(x, t, w, g - t, "#343a56"); for (let j = 0; j < 12; j++) for (let k = 0; k < 3; k++) if ((j + k) % 2) R(x + w * (0.15 + k * 0.28), t + (0.04 + j * 0.05) * VH, w * 0.14, 0.025 * VH, "#ffe8a3");
+    fill("#f5c542"); ctx.beginPath(); ctx.moveTo(x, t); ctx.lineTo(x + w / 2, t - 0.08 * VH); ctx.lineTo(x + w, t); ctx.fill();
+  } else if (o.city === 1) { // library tower
+    R(x, t, w, g - t, "#9c9a92"); R(x - 4 * S, t, w + 8 * S, 0.03 * VH, "#bb0000");
+    fill("#fff"); ctx.beginPath(); ctx.arc(x + w / 2, t + 0.12 * VH, 0.06 * VH, 0, 7); ctx.fill(); ctx.strokeStyle = "#333"; ctx.lineWidth = 3 * S; ctx.beginPath(); ctx.moveTo(x + w / 2, t + 0.12 * VH); ctx.lineTo(x + w / 2, t + 0.08 * VH); ctx.moveTo(x + w / 2, t + 0.12 * VH); ctx.lineTo(x + w / 2 + 0.03 * VH, t + 0.12 * VH); ctx.stroke();
+  } else { // old bell tower (Campanone / El Micalet)
+    R(x, t, w, g - t, c.stone); R(x - 5 * S, t - 0.02 * VH, w + 10 * S, 0.03 * VH, c.trim);
+    for (let k = 0; k < 3; k++) R(x + w * (0.1 + k * 0.32), t - 0.06 * VH, w * 0.18, 0.05 * VH, c.stone);
+    fill("#3b2a1a"); ctx.beginPath(); ctx.roundRect(x + w * 0.3, t + 0.06 * VH, w * 0.4, 0.1 * VH, [w * 0.2, w * 0.2, 0, 0]); ctx.fill();
+    emoji("🔔", x + w / 2, t + 0.12 * VH, 0.06 * VH);
+  }
+  fill("#fff"); ctx.fillRect(x - 3 * S, t - 0.01 * VH, w + 6 * S, 5 * S);
+  emoji("⬆️", x + w / 2, t - 0.12 * VH, 0.06 * VH);
+  label(c.tower, x + w / 2, t - 0.2 * VH);
+}
+function drawGate(o) {
+  const c = CITIES[o.city], x = px(o.x), w = o.w * VH, t = py(o.top), g = py(GROUND), y0 = VTOP;
+  if (o.city === 3) { // Torres de Serranos: two crenellated towers
+    R(x - 0.12 * VH, y0, w + 0.24 * VH, t - y0, c.stone);
+    for (let k = 0; k < 6; k++) R(x - 0.12 * VH + k * (w + 0.24 * VH) / 6, t - 0.02 * VH, 0.04 * VH, 0.02 * VH, "#00000040");
+    R(x - 0.12 * VH, t, 0.12 * VH, g - t, c.stone); R(x + w, t, 0.12 * VH, g - t, c.stone);
+  } else if (o.city === 0) { // Porta San Giacomo: white gate in the Venetian walls
+    R(x - 0.1 * VH, y0, w + 0.2 * VH, t - y0, "#ece6da");
+    for (let k = 0; k < 4; k++) R(x - 0.06 * VH + k * (w + 0.12 * VH) / 3.4, t - 0.2 * VH, 0.04 * VH, 0.18 * VH, "#d6cdbb");
+    R(x - 0.1 * VH, t, 0.1 * VH, g - t, "#ece6da"); R(x + w, t, 0.1 * VH, g - t, "#ece6da");
+    emoji("🦁", x + w / 2, t - 0.28 * VH, 0.1 * VH);
+  } else {
+    const col = o.city === 1 ? "#a8a8a8" : "#d9a066";
+    R(x - 0.1 * VH, y0, w + 0.2 * VH, t - y0, col); R(x - 0.1 * VH, t, 0.1 * VH, g - t, col); R(x + w, t, 0.1 * VH, g - t, col);
+    if (o.city === 1) txt("O-H", x + w / 2, t - 0.15 * VH, 34, "#bb0000"); else emoji("🍑", x + w / 2, t - 0.15 * VH, 0.12 * VH);
+  }
+  fill("rgba(0,0,0,.25)"); ctx.beginPath(); ctx.moveTo(x, t); ctx.quadraticCurveTo(x + w / 2, t - 0.12 * VH, x + w, t); ctx.lineTo(x + w, t + 4 * S); ctx.lineTo(x, t + 4 * S); ctx.fill();
+  lights(x, t + 6 * S, x + w, t + 6 * S, 8);
+  emoji("⬇️", x + w / 2, t + 0.07 * VH, 0.06 * VH);
+  label(c.gate, x + w / 2, t - 0.05 * VH);
+}
+function drawSleigh(s) {
+  const P = PLAYERS[s.i], x = px(s.x), y = py(s.y), u = VH * SL;
+  ctx.save(); ctx.translate(x, y);
+  if (s.spin > 0) ctx.rotate(Math.sin(s.spin * 25) * 0.3);
+  const gallop = Math.sin(game.t * 14);
+  // reindeer (front one has a shiny red nose)
+  for (const [rx, ry, lead] of [[0.27, 0.0, false], [0.43, -0.025, true]]) {
+    const X = rx * u, Y = ry * u;
+    ctx.strokeStyle = "#5c3a1e"; ctx.lineWidth = 3 * S;
+    for (const lx of [-0.04, 0.04]) { ctx.beginPath(); ctx.moveTo(X + lx * u, Y + 0.02 * u); ctx.lineTo(X + lx * u + gallop * 0.02 * u * (lx > 0 ? 1 : -1), Y + 0.07 * u); ctx.stroke(); }
+    fill("#8b5a2b"); ctx.beginPath(); ctx.ellipse(X, Y, 0.065 * u, 0.03 * u, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(X + 0.07 * u, Y - 0.04 * u, 0.025 * u, 0.02 * u, -0.4, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#c9a26b"; ctx.lineWidth = 2.5 * S; ctx.beginPath();
+    ctx.moveTo(X + 0.06 * u, Y - 0.055 * u); ctx.lineTo(X + 0.04 * u, Y - 0.1 * u); ctx.lineTo(X + 0.02 * u, Y - 0.11 * u);
+    ctx.moveTo(X + 0.045 * u, Y - 0.085 * u); ctx.lineTo(X + 0.07 * u, Y - 0.11 * u); ctx.stroke();
+    if (lead) { fill("#ff2d2d"); ctx.shadowColor = "#ff2d2d"; ctx.shadowBlur = 16 * S; ctx.beginPath(); ctx.arc(X + 0.095 * u, Y - 0.04 * u, 0.013 * u, 0, 7); ctx.fill(); ctx.shadowBlur = 0; }
+    R(X - 0.02 * u, Y - 0.01 * u, 0.04 * u, 0.012 * u, P.color); // harness
+  }
+  // reins from Santa's hands
+  ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 2 * S; ctx.beginPath();
+  ctx.moveTo(0.02 * u, -0.05 * u); ctx.quadraticCurveTo(0.15 * u, -0.01 * u + gallop * 2 * S, 0.33 * u, -0.04 * u);
+  ctx.moveTo(0.02 * u, -0.05 * u); ctx.quadraticCurveTo(0.25 * u, -0.04 * u + gallop * 2 * S, 0.5 * u, -0.065 * u); ctx.stroke();
+  // sleigh
+  ctx.strokeStyle = "#f5c542"; ctx.lineWidth = 4 * S; ctx.beginPath(); ctx.moveTo(-0.2 * u, 0.065 * u); ctx.lineTo(0.1 * u, 0.065 * u); ctx.quadraticCurveTo(0.15 * u, 0.065 * u, 0.14 * u, 0.03 * u); ctx.stroke();
+  fill(P.color); ctx.beginPath(); ctx.moveTo(-0.2 * u, -0.06 * u); ctx.quadraticCurveTo(-0.23 * u, 0.05 * u, -0.15 * u, 0.05 * u); ctx.lineTo(0.08 * u, 0.05 * u); ctx.quadraticCurveTo(0.12 * u, 0.0, 0.08 * u, -0.02 * u); ctx.lineTo(-0.1 * u, -0.02 * u); ctx.closePath(); ctx.fill();
+  R(-0.16 * u, 0.0, 0.22 * u, 0.012 * u, "#f5c542");
+  fill("#8d5524"); ctx.beginPath(); ctx.ellipse(-0.15 * u, -0.07 * u, 0.05 * u, 0.06 * u, 0, 0, 7); ctx.fill();
+  emoji("🎁", -0.17 * u, -0.13 * u, 0.06 * u);
+  // Santa
+  fill("#d62828"); ctx.beginPath(); ctx.arc(-0.03 * u, -0.06 * u, 0.045 * u, 0, 7); ctx.fill();
+  fill("#ffd8b1"); ctx.beginPath(); ctx.arc(-0.02 * u, -0.12 * u, 0.026 * u, 0, 7); ctx.fill();
+  fill("#fff"); ctx.beginPath(); ctx.arc(-0.015 * u, -0.1 * u, 0.026 * u, 0, Math.PI); ctx.fill();
+  fill("#d62828"); ctx.beginPath(); ctx.moveTo(-0.05 * u, -0.135 * u); ctx.lineTo(-0.065 * u, -0.19 * u); ctx.lineTo(0.008 * u, -0.135 * u); ctx.fill();
+  fill("#fff"); ctx.beginPath(); ctx.arc(-0.065 * u, -0.19 * u, 0.012 * u, 0, 7); ctx.fill(); ctx.fillRect(-0.05 * u, -0.142 * u, 0.06 * u, 0.012 * u);
+  ctx.restore();
+  // name tag so each kid can find their sleigh
+  const tag = s.cpu ? "🧝 Elf" : s.i ? "P2" : "P1";
+  ctx.font = `bold ${26 * S}px "Arial Rounded MT Bold", sans-serif`;
+  const tw = ctx.measureText(tag).width + 22 * S, ty = Math.max(VTOP + 20 * S, y - 0.27 * u);
+  fill(P.color); ctx.beginPath(); ctx.roundRect(x + 0.1 * u - tw / 2, ty - 17 * S, tw, 34 * S, 17 * S); ctx.fill();
+  txt(tag, x + 0.1 * u, ty, 26, "#fff");
+  if (s.shake > 0.5 && Math.random() < 0.5) game.parts.push({ x: s.x - 0.2 * SL, y: s.y + 0.04, vx: -0.3, vy: 0.05, life: 0.6, color: "#fff3bf" });
+}
+
+function northPole() { // Flight School scenery: snowy hills and candy canes
+  const b = py(GROUND);
+  fill("#c5dcef"); for (let k = -1; k < 5; k++) { const x = ((k * 0.9 - CAM * 0.25) % 4.5 + 4.5) % 4.5 - 0.5; ctx.beginPath(); ctx.ellipse(x * VH * 1.2, b, 0.7 * VH, 0.28 * VH, 0, Math.PI, 0); ctx.fill(); }
+  for (let k = 0; k < 6; k++) {
+    const x = (((k * 0.75 - CAM * 0.5) % 4.5) + 4.5) % 4.5 * VH;
+    ctx.lineCap = "round"; ctx.lineWidth = 12 * S;
+    ctx.strokeStyle = "#fff"; ctx.beginPath(); ctx.moveTo(x, b); ctx.lineTo(x, b - 0.25 * VH); ctx.arc(x + 0.05 * VH, b - 0.25 * VH, 0.05 * VH, Math.PI, 0); ctx.stroke();
+    ctx.strokeStyle = "#e03131"; ctx.setLineDash([10 * S, 12 * S]); ctx.beginPath(); ctx.moveTo(x, b); ctx.lineTo(x, b - 0.25 * VH); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+
+function drawView(camX, top, hh) {
+  VTOP = top; VX = 0; VH = hh * ZOOM; VY = top + hh - VH; CAM = camX;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, top, W, hh); ctx.clip();
+  const ci = camX < -1 ? -1 : Math.max(0, Math.min(CITIES.length - 1, Math.floor((camX + 1) / CITY_LEN))), c = CITIES[Math.max(0, ci)];
+  const g = ctx.createLinearGradient(0, top, 0, top + hh); g.addColorStop(0, c.sky[0]); g.addColorStop(1, c.sky[1]);
+  fill(g); ctx.fillRect(0, top, W, hh);
+  for (const st of starsBg) { fill(`rgba(255,255,255,${0.4 + 0.6 * Math.abs(Math.sin(game.t + st.s * 9))})`); ctx.fillRect(st.x * W, top + st.y * hh, 3 * S, 3 * S); }
+  fill("#fff9db"); ctx.beginPath(); ctx.arc(W * 0.88, top + hh * 0.12, hh * 0.05, 0, 7); ctx.fill();
+  fill(c.sky[0]); ctx.beginPath(); ctx.arc(W * 0.88 + hh * 0.022, top + hh * 0.11, hh * 0.045, 0, 7); ctx.fill();
+  if (ci < 0) northPole();
+  else {
+    const span = 3.7 * VH, off = -((((camX * 0.25 * VH) % span) + span) % span);
+    for (let k = -1; k < Math.ceil(W / span) + 1; k++) skyline(ci, off + k * span);
+  }
+  fill(c.sky[1] + "66"); ctx.fillRect(0, top, W, hh); // night haze pushes the city into the distance
+  R(0, py(GROUND), W, top + hh - py(GROUND), "#e7f5ff");
+  for (const o of OBJS) {
+    if (o.x + o.w < CAM - 0.5 || o.x > CAM + W / VH + 0.5) continue;
+    if (o.t === "house") drawHouse(o); else if (o.t === "bridge") drawBridge(o); else if (o.t === "tower") drawTower(o); else drawGate(o);
+  }
+  if (TRIP - CAM < W / VH + 1 && TRIP - CAM > -1) { const fx = px(TRIP); for (let k = 0; k < 24; k++) R(fx, top + k * hh / 24, 0.05 * VH, hh / 24, k % 2 ? "#000" : "#fff"); txt("🏁 FINISH", fx, top + hh * 0.16, 44, "#ffd43b"); }
+  for (const gft of game.gifts) { ctx.save(); ctx.translate(px(gft.x), py(gft.y)); ctx.rotate(gft.rot); const z = 0.045 * VH; R(-z / 2, -z / 2, z, z, gft.c); R(-z / 10, -z / 2, z / 5, z, "#ffd43b"); R(-z / 2, -z / 10, z, z / 5, "#ffd43b"); ctx.restore(); }
+  for (const s of game.sleighs) drawSleigh(s);
+  for (const p of game.parts) { ctx.globalAlpha = Math.max(0, p.life); fill(p.color); ctx.fillRect(px(p.x), py(p.y), 7 * S, 7 * S); }
+  ctx.globalAlpha = 1;
+  fill("rgba(255,255,255,.85)");
+  for (const f of flakes) { ctx.beginPath(); ctx.arc(((f.x * W - camX * 40 * f.s + Math.sin(f.d) * 20) % W + W) % W, top + f.y * hh, f.s * 3 * S, 0, 7); ctx.fill(); }
+  // popups next to each sleigh
+  for (const s of game.sleighs) s.popups.forEach((p, k) => { ctx.globalAlpha = Math.min(1, p.life * 2); txt(p.text, Math.min(W - 300 * S, Math.max(300 * S, px(s.x))), Math.max(top + 170 * S, py(s.y) - 0.3 * VH * SL - (p.y + k * 0.06) * VH), p.size, p.color); });
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawHUD() {
+  game.sleighs.forEach((s, i) => {
+    const P = PLAYERS[i], left = i === 0, x = left ? 24 * S : W - 24 * S, al = left ? "left" : "right";
+    txt(`${i ? "P2" : "P1"} ${P.name}${s.cpu ? " (Elf 🧝)" : ""}`, x, 34 * S, 32, P.light, al);
+    if (game.state !== "school" && game.state !== "graduate") txt(`⭐ ${s.score}   🎁 ${s.gifts}`, x, 78 * S, 42, "#ffd43b", al);
+    const bw = 240 * S, bx = left ? x : x - bw, by = (game.state === "school" ? 62 : 108) * S;
+    fill("rgba(0,0,0,.45)"); ctx.beginPath(); ctx.roundRect(bx, by, bw, 28 * S, 14 * S); ctx.fill();
+    fill(s.shake > 0.55 ? "#ff6b6b" : "#ffd43b"); ctx.beginPath(); ctx.roundRect(bx, by, Math.max(28 * S, bw * s.shake), 28 * S, 14 * S); ctx.fill();
+    txt(s.shake > 0.55 ? "🦌 ZOOMING!" : "🦌 shake = faster", bx + bw / 2, by + 14 * S, 20);
+  });
+  if (game.state === "school" || game.state === "graduate") return;
+  const ci = Math.max(0, game.bannerCity), c = CITIES[ci];
+  txt(`${c.flag} ${c.name}`, W / 2, 34 * S, 34, "#fff");
+  const mx = W * 0.3, mw = W * 0.4, my = H - 34 * S;
+  fill("rgba(0,0,0,.45)"); ctx.fillRect(mx, my - 4 * S, mw, 8 * S);
+  CITIES.forEach((cc, k) => emoji(cc.flag, mx + mw * (k + 0.5) / CITIES.length, my - 22 * S, 30 * S));
+  emoji("🏁", mx + mw + 22 * S, my, 30 * S);
+  for (const q of game.sleighs) { fill(PLAYERS[q.i].color); ctx.beginPath(); ctx.arc(mx + mw * Math.min(1, Math.max(0, q.x) / TRIP), my, 11 * S, 0, 7); ctx.fill(); }
+  if (game.bannerT > 0) {
+    const a = Math.min(1, game.bannerT, (3.5 - game.bannerT) * 3);
+    ctx.globalAlpha = a; fill("rgba(0,0,0,.45)"); ctx.fillRect(0, H * 0.14, W, H * 0.16);
+    txt(`${c.flag} Welcome to ${c.name}! ${c.flag}`, W / 2, H * 0.19, 66, "#fff");
+    txt(c.hello, W / 2, H * 0.26, 46, "#ffd43b"); ctx.globalAlpha = 1;
+  }
+}
+
+// the coach: a little stick figure that shows the move
+function drawCoach(kind, cx, cy, s, t) {
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = Math.max(3, s * 0.045); ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const neck = cy - 0.25 * s, hip = cy + 0.1 * s;
+  ctx.beginPath(); ctx.arc(cx, cy - 0.36 * s, 0.1 * s, 0, 7); ctx.stroke();
+  fill("#fff"); ctx.beginPath(); ctx.arc(cx - 0.035 * s, cy - 0.37 * s, 0.012 * s, 0, 7); ctx.arc(cx + 0.035 * s, cy - 0.37 * s, 0.012 * s, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy - 0.35 * s, 0.05 * s, 0.2, Math.PI - 0.2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx, neck); ctx.lineTo(cx, hip); ctx.moveTo(cx, hip); ctx.lineTo(cx - 0.12 * s, cy + 0.45 * s); ctx.moveTo(cx, hip); ctx.lineTo(cx + 0.12 * s, cy + 0.45 * s); ctx.stroke();
+  const sh = [cx - 0.1 * s, cy - 0.2 * s], sh2 = [cx + 0.1 * s, cy - 0.2 * s];
+  let L, Rr;
+  const bob = Math.sin(t * 4) * 0.03 * s;
+  if (kind === "up" || kind === "over") { L = [cx - 0.17 * s, cy - 0.58 * s + bob]; Rr = [cx + 0.17 * s, cy - 0.58 * s + bob]; }
+  else if (kind === "down" || kind === "under") { L = [cx - 0.16 * s, cy + 0.1 * s - bob]; Rr = [cx + 0.16 * s, cy + 0.1 * s - bob]; }
+  else if (kind === "shake") { const w = Math.sin(t * 22) * 0.07 * s; L = [cx - 0.13 * s, cy - 0.06 * s + w]; Rr = [cx + 0.13 * s, cy - 0.06 * s + w]; }
+  else { const sep = Math.abs(Math.sin(t * 4)) * 0.22 * s; L = [cx - 0.02 * s - sep, cy - 0.15 * s]; Rr = [cx + 0.02 * s + sep, cy - 0.15 * s];
+    if (sep < 0.03 * s) emoji("💥", cx, cy - 0.15 * s, 0.18 * s); }
+  ctx.beginPath(); ctx.moveTo(...sh); ctx.lineTo(...L); ctx.moveTo(...sh2); ctx.lineTo(...Rr); ctx.stroke();
+  if (kind !== "clap") { // the reins
+    ctx.strokeStyle = "#d4a017"; ctx.lineWidth = Math.max(2, s * 0.025);
+    ctx.beginPath(); ctx.moveTo(...L); ctx.quadraticCurveTo(cx, Math.max(L[1], Rr[1]) + 0.08 * s, ...Rr); ctx.stroke();
+  }
+  const arrow = { up: "⬆️", over: "⬆️", down: "⬇️", under: "⬇️", shake: "💨", clap: "👏" }[kind];
+  emoji(arrow, cx + 0.38 * s, cy - 0.2 * s + Math.sin(t * 5) * 0.04 * s, 0.22 * s);
+}
+function drawSchoolPanel() {
+  const sc = game.school, st = STEPS[sc.step], pw = W * 0.5, ph = H * 0.3, x0 = (W - pw) / 2, y0 = 14 * S;
+  fill("rgba(10,20,60,.82)"); ctx.beginPath(); ctx.roundRect(x0, y0, pw, ph, 28 * S); ctx.fill();
+  ctx.strokeStyle = "#ffd43b"; ctx.lineWidth = 4 * S; ctx.stroke();
+  if (sc.t < 0) { // intro
+    txt("🎓 FLIGHT SCHOOL 🎓", W / 2, y0 + ph * 0.38, 70, "#ffd43b");
+    txt("Let's practice every move!", W / 2, y0 + ph * 0.68, 44, "#fff");
+    return;
+  }
+  drawCoach(st.key, x0 + ph * 0.5, y0 + ph * 0.52, ph * 0.85, game.t);
+  const tx = x0 + ph * 1.05 + (pw - ph * 1.05) / 2;
+  txt(`Step ${sc.step + 1} of ${STEPS.length}`, tx, y0 + ph * 0.14, 26, "rgba(255,255,255,.7)");
+  txt(st.title, tx, y0 + ph * 0.36, 52, "#ffd43b");
+  txt(st.sub, tx, y0 + ph * 0.56, 32, "#fff");
+  game.sleighs.forEach((s, i) => {
+    const bx = tx + (i ? 30 : -30) * S + (i ? 0 : -150 * S), by = y0 + ph * 0.8;
+    txt(`${s.cpu ? "🧝" : i ? "P2" : "P1"} ${s.done ? "✅" : "⬜"}`, bx + 75 * S, by, 40, PLAYERS[i].light);
+  });
+  for (let k = 0; k < STEPS.length; k++) { fill(k < sc.step ? "#8ce99a" : k === sc.step ? "#ffd43b" : "rgba(255,255,255,.3)"); ctx.beginPath(); ctx.arc(W / 2 + (k - 2.5) * 30 * S, y0 + ph + 22 * S, 9 * S, 0, 7); ctx.fill(); }
+  if (sc.cheer > 0) txt("⭐ GREAT JOB! ⭐", W / 2, H * 0.55, 110, "#ffd43b");
+}
+
+function drawCamInset() {
+  if (video.readyState < 2) return;
+  const vw = video.videoWidth, vh = video.videoHeight, ih = H * 0.14, iw = ih * vw / vh, ix = W - iw - 16 * S, iy = H * 0.62 - ih / 2;
+  ctx.save(); ctx.beginPath(); ctx.roundRect(ix, iy, iw, ih, 12 * S); ctx.clip();
+  ctx.translate(ix + iw, iy); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, iw, ih); ctx.restore();
+  poses.forEach((p, i) => { for (const k of [15, 16]) { fill(PLAYERS[Math.min(i, 1)].color); ctx.beginPath(); ctx.arc(ix + p[k].x * iw, iy + p[k].y * ih, 7 * S, 0, 7); ctx.fill(); } });
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 3 * S; ctx.beginPath(); ctx.roundRect(ix, iy, iw, ih, 12 * S); ctx.stroke();
+}
+
+function draw() {
+  fill("#050a1e"); ctx.fillRect(0, 0, W, H);
+  if (game.state === "title") {
+    const cam = (game.t * 0.4) % TRIP;
+    const saved = game.sleighs;
+    game.sleighs = [{ i: 0, x: cam + 0.6, y: 0.1 + Math.sin(game.t) * 0.1, shake: 0.6, spin: 0, popups: [], cpu: false }];
+    drawView(cam, 0, H);
+    game.sleighs = saved;
+    fill("rgba(5,10,30,.6)"); ctx.fillRect(0, 0, W, H);
+    txt("🎅 SANTA'S SLEIGH RACE 🦌", W / 2, H * 0.13, 110, "#ff6b6b");
+    txt("🇮🇹 Bergamo  →  🌰 Ohio State  →  🍑 Atlanta  →  🇪🇸 Valencia", W / 2, H * 0.25, 48, "#ffd43b");
+    txt("🙌 Hands UP = fly up    👇 Hands DOWN = fly down", W / 2, H * 0.37, 46);
+    txt("🦌 Shake = faster    👏 Clap = drop a present", W / 2, H * 0.45, 46, "#8ce99a");
+    txt(game.schooled ? "🎓 Flight School done — let's race!" : "🎓 First we'll practice each move at Flight School!", W / 2, H * 0.55, 42, "#74c0fc");
+    txt(poses.length >= 2 ? "Two racers ready! 🔴 left kid = Red Sleigh · 🟢 right kid = Green Sleigh" : poses.length === 1 ? "One racer? An elf 🧝 will fly the Green Sleigh!" : "Step back so the camera can see you", W / 2, H * 0.64, 36, "#ffc9c9");
+    txt(`🙌 Raise BOTH hands over your head to ${game.schooled ? "take off" : "start"}! 🙌`, W / 2, H * 0.77, 56, "#8ce99a");
+    txt("grown-ups: Enter = skip practice and race", W / 2, H * 0.84, 24, "rgba(255,255,255,.5)");
+    if (game.raise > 0) { ctx.strokeStyle = "#8ce99a"; ctx.lineWidth = 16 * S; ctx.beginPath(); ctx.arc(W / 2, H * 0.92, 40 * S, -1.57, -1.57 + game.raise / 1.2 * 6.283); ctx.stroke(); }
+  } else {
+    drawView(game.cam, 0, H);
+    drawHUD();
+    if (game.state === "school") drawSchoolPanel();
+    if (game.state === "graduate") { txt("🎓 YOU'RE READY TO RACE! 🎉", W / 2, H * 0.3, 96, "#ffd43b"); txt("Get ready…", W / 2, H * 0.42, 50, "#fff"); }
+    if (game.state === "countdown") {
+      const n = Math.ceil(game.countdown);
+      txt(n > 3 ? "Hold your reins!" : String(n), W / 2, H * 0.4, n > 3 ? 110 : 220, "#fff");
+    }
+    if (game.state === "over") {
+      fill("rgba(5,10,30,.75)"); ctx.fillRect(0, 0, W, H);
+      const [a, b] = game.sleighs, win = a.score === b.score ? -1 : a.score > b.score ? 0 : 1;
+      txt(win < 0 ? "🎄 IT'S A TIE! 🎄" : `👑 ${PLAYERS[win].name} wins! 👑`, W / 2, H * 0.17, 100, win < 0 ? "#ffd43b" : PLAYERS[win].light);
+      [a, b].forEach((s, k) => txt(`${k ? "🟢" : "🔴"} ${PLAYERS[k].name}${s.cpu ? " (Elf)" : ""}:  ⭐ ${s.score} points   🎁 ${s.gifts} presents delivered`, W / 2, H * (0.33 + k * 0.09), 52, PLAYERS[k].light));
+      txt("✅ Everybody is on the NICE LIST! ✅", W / 2, H * 0.55, 60, "#8ce99a");
+      txt("🙌 Raise BOTH hands to fly again! 🙌", W / 2, H * 0.75, 60, "#fff");
+      if (game.raise > 0) { ctx.strokeStyle = "#8ce99a"; ctx.lineWidth = 18 * S; ctx.beginPath(); ctx.arc(W / 2, H * 0.87, 45 * S, -1.57, -1.57 + game.raise / 1.2 * 6.283); ctx.stroke(); }
+    }
+  }
+  drawCamInset();
+  if (!AC || AC.state !== "running") txt("🔊 Click the screen once to turn on sound", W / 2, H - 70 * S, 30, "#ffe066");
+  if (status) txt(status, W / 2, H - 110 * S, 36, "#ffc9c9");
+}
+
+// ======================= input & loop =======================
+addEventListener("keydown", e => {
+  keys[e.key] = true; audio();
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === "m" || e.key === "M") musicOn = !musicOn;
+  if (e.key === "v" || e.key === "V") { voiceOn = !voiceOn; speechSynthesis.cancel(); }
+  if (e.key === "h" || e.key === "H") location.href = "index.html";
+  if (e.key === "c" || e.key === "C") photosOn = !photosOn;
+  if (e.key === "Enter" && (game.state === "title" || game.state === "over")) { game.schooled = true; startRace(); }
+  if ((e.key === "n" || e.key === "N") && game.state === "school" && game.school.cheer === 0 && game.school.t >= 0) game.sleighs.forEach(s => s.done = true); // grown-ups: skip this practice step
+  if ((e.key === "r" || e.key === "R") && game.state === "school") { game.schooled = true; startRace(); }
+  if (e.key === "e" || e.key === "E") keys.drop0 = true;
+  if (e.key === "/") { keys.drop1 = true; e.preventDefault(); }
+  if (e.key.startsWith("Arrow")) e.preventDefault();
+});
+addEventListener("keyup", e => { keys[e.key] = false; });
+addEventListener("pointerdown", audio);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  track(now, dt); update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

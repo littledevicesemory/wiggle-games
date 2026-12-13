@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wiggle Games</title>
+<style>
+  html { min-height: 100%; background: radial-gradient(circle at 50% 20%, #2b3a8c, #0b1030) fixed; }
+  body { margin: 0; color: #fff; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; text-align: center; }
+  h1 { font-size: clamp(36px, 6vw, 100px); margin: 4vh 0 0; color: #ffd43b; text-shadow: 0 6px 0 rgba(0,0,0,.35); }
+  p { font-size: clamp(16px, 1.8vw, 28px); opacity: .85; margin: 0 16px 3vh; }
+  .row { display: flex; gap: 2.5vw; justify-content: center; flex-wrap: wrap; padding: 0 16px; max-width: 1700px; margin: 0 auto; }
+  a { display: block; box-sizing: border-box; width: min(22vw, 400px); min-width: 200px; padding: 2vh 1.2vw; border-radius: 32px; color: #fff; text-decoration: none;
+      font-size: clamp(22px, 2.6vw, 48px); box-shadow: 0 10px 0 rgba(0,0,0,.35); transition: transform .15s; }
+  a:hover, a:focus { transform: scale(1.06) rotate(-1deg); outline: none; }
+  a .e { font-size: clamp(44px, 8vh, 110px); display: block; line-height: 1.15; }
+  a small { display: block; font-size: clamp(12px, 1.2vw, 21px); opacity: .9; margin-top: .6vh; }
+  .b { background: #f06595; } .r { background: #339af0; } .s { background: #7048e8; } .o { background: #c92a2a; } .t { background: #2f9e44; } .x { background: linear-gradient(135deg, #c92a2a, #2b8a3e); } .k { background: linear-gradient(135deg, #1c7ed6, #f59f00); }
+  .tip { margin: 3vh 16px; font-size: clamp(12px, 1.2vw, 20px); opacity: .6; }
+</style>
+</head>
+<body>
+  <h1>Wiggle Games</h1>
+  <p>Pick a game! Your body is the controller.</p>
+  <div class="row">
+    <a class="b" href="balloons.html"><span class="e">🎈</span>Balloon Bop<small>Hands, feet &amp; heads keep balloons up · press 1</small></a>
+    <a class="r" href="race.html"><span class="e">🏎️</span>Zoom Zoom Racers<small>Lean, run &amp; jump to drive · press 2</small></a>
+    <a class="s" href="space.html"><span class="e">🚀</span>Star Blasters<small>Step, squat, punch &amp; clap in space · press 3</small></a>
+    <a class="o" href="orchestra.html"><span class="e">🎼</span>Little Maestro<small>Conduct the orchestra, with Christmas songs! · press 4</small></a>
+    <a class="t" href="tennis.html"><span class="e">🎾</span>Pixel Tennis<small>Retro 8-bit tennis, kids vs robots · press 5</small></a>
+    <a class="x" href="sleigh.html"><span class="e">🛷</span>Santa's Sleigh Race<small>Steer the reindeer, drop presents, race the world! · press 6</small></a>
+    <a class="k" href="soccer.html"><span class="e">⚽</span>Shootout Stars<small>Penalty shootout: kick for real, dive to save! · press 7</small></a>
+  </div>
+  <div class="tip">Up to 2 players at once · stand back so the camera sees you head to toe · press H in a game to come back here</div>
+  <div class="tip"><a href="photos.html" style="display:inline; padding:0; width:auto; min-width:0; box-shadow:none; font-size:inherit; color:#ffe066;">📷 Photo album (for grown-ups)</a></div>
+<script>
+const GAMES = { 1: "balloons.html", 2: "race.html", 3: "space.html", 4: "orchestra.html", 5: "tennis.html", 6: "sleigh.html", 7: "soccer.html" };
+addEventListener("keydown", e => { if (GAMES[e.key]) location.href = GAMES[e.key]; });
+</script>
+</body>
+</html>

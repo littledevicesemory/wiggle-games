@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Balloon Bop</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10163a; overflow: hidden; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #help { position: fixed; bottom: 10px; right: 14px; font-size: 14px; opacity: .55; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="help">F = fullscreen · M = music on/off · Space = start · Esc = menu · H = game menu</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ---------- setup ----------
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+let W = 0, H = 0, S = 1; // S = scale unit (1 at 1080p height)
+function resize() {
+  W = canvas.width = innerWidth * devicePixelRatio;
+  H = canvas.height = innerHeight * devicePixelRatio;
+  S = H / 1080;
+}
+addEventListener("resize", resize); resize();
+
+let status = "Loading the body tracker…";
+let landmarker = null;
+
+async function init() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await PoseLandmarker.createFromOptions(files, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+        delegate: "GPU",
+      },
+      runningMode: "VIDEO",
+      numPoses: 2, // two kids at once
+      minPoseDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+    status = "";
+  } catch (e) {
+    status = "Couldn't start: " + e.message + " (allow camera access, then reload)";
+    console.error(e);
+  }
+}
+init();
+
+// ---------- sound (all synthesized, no files needed) ----------
+let AC = null, master = null, musicOn = true, musicGain = null;
+function audio() {
+  if (!AC) {
+    AC = new AudioContext();
+    master = AC.createGain(); master.gain.value = 0.8; master.connect(AC.destination);
+    musicGain = AC.createGain(); musicGain.gain.value = 0.18; musicGain.connect(master);
+    startMusic();
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function tone(freq, dur, type = "sine", vol = 0.4, slideTo = null, when = 0, dest = master) {
+  const t = AC.currentTime + when;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol = 0.4) {
+  const buf = AC.createBuffer(1, AC.sampleRate * dur, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2;
+  const s = AC.createBufferSource(), g = AC.createGain();
+  s.buffer = buf; g.gain.value = vol; s.connect(g); g.connect(master); s.start();
+}
+const sfx = {
+  bop(part) {
+    if (!AC) return;
+    const base = part === "head" ? 220 : part === "foot" ? 330 : 440;
+    tone(base, 0.25, "triangle", 0.5, base * 2.2);
+  },
+  pop() { if (!AC) return; noise(0.25, 0.6); tone(180, 0.3, "sine", 0.3, 60); },
+  star() { if (!AC) return; [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.25, "square", 0.12, null, i * 0.07)); },
+  fanfare() { if (!AC) return; [523, 659, 784, 1047, 784, 1047].forEach((f, i) => tone(f, 0.35, "square", 0.15, null, i * 0.13)); },
+  tick() { if (!AC) return; tone(880, 0.08, "sine", 0.2); },
+};
+// Simple happy loop: bass + melody, scheduled ahead.
+function startMusic() {
+  const bpm = 120, step = 60 / bpm / 2;
+  const bass = [131, 131, 196, 196, 175, 175, 196, 196];
+  const mel = [523, 0, 659, 784, 0, 659, 698, 0, 587, 0, 698, 880, 784, 0, 659, 0];
+  let n = 0, next = AC.currentTime + 0.1;
+  setInterval(() => {
+    while (next < AC.currentTime + 0.3) {
+      if (musicOn && game.state !== "menu-quiet") {
+        const w = next - AC.currentTime;
+        if (n % 2 === 0) tone(bass[(n / 2) % 8], step * 1.8, "triangle", 0.5, null, w, musicGain);
+        const m = mel[n % 16]; if (m) tone(m, step * 0.9, "sine", 0.35, null, w, musicGain);
+      }
+      next += step; n++;
+    }
+  }, 50);
+}
+
+// ---------- body tracking -> "paddles" ----------
+// MediaPipe pose indices
+const PARTS = [
+  { i: 0, kind: "head", r: 75 },  // nose (we make the head zone big)
+  { i: 15, kind: "hand", r: 55 }, { i: 16, kind: "hand", r: 55 }, // wrists
+  { i: 19, kind: "hand", r: 55 }, { i: 20, kind: "hand", r: 55 }, // index fingers
+  { i: 27, kind: "foot", r: 60 }, { i: 28, kind: "foot", r: 60 }, // ankles
+  { i: 25, kind: "foot", r: 55 }, { i: 26, kind: "foot", r: 55 }, // knees count as "legs"
+];
+const COLORS = { head: "#ffd43b", hand: "#4dabf7", foot: "#69db7c" };
+let players = []; // [{pts:[{x,y,vx,vy,kind,r,vis}], raw}]
+let prev = [];
+
+function videoRect() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const sc = Math.max(W / vw, H / vh);
+  const dw = vw * sc, dh = vh * sc;
+  return { dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
+}
+function toScreen(lm, r) { return { x: W - (r.dx + lm.x * r.dw), y: r.dy + lm.y * r.dh }; } // mirrored
+
+let lastVideoTime = -1;
+function track(now, dt) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  const r = videoRect();
+  // keep players in a stable left/right order so velocities match up
+  const poses = (res.landmarks || []).slice().sort((a, b) => b[0].x - a[0].x);
+  players = poses.map((lms, pi) => {
+    const pts = PARTS.map((p, k) => {
+      const lm = lms[p.i];
+      const s = toScreen(lm, r);
+      const old = prev[pi]?.pts[k];
+      let vx = 0, vy = 0;
+      if (old && dt > 0) { vx = (s.x - old.x) / dt; vy = (s.y - old.y) / dt; }
+      return { ...s, vx, vy, kind: p.kind, r: p.r * S, vis: (lm.visibility ?? 1) > 0.5 };
+    });
+    return { pts, raw: lms.map(l => toScreen(l, r)) };
+  });
+  prev = players;
+}
+
+// ---------- game ----------
+const BALLOON_COLORS = ["#ff6b6b", "#f06595", "#cc5de8", "#5c7cfa", "#22b8cf", "#51cf66", "#fcc419", "#ff922b"];
+const game = { state: "menu", score: 0, time: 60, balloons: [], particles: [], popups: [], stars: [], hits: 0, best: 0, raiseTimer: 0, countdown: 0 };
+
+function newBalloon(x) {
+  return {
+    x: x ?? W * (0.25 + Math.random() * 0.5), y: -80 * S,
+    vx: (Math.random() - 0.5) * 100 * S, vy: 60 * S,
+    r: 85 * S, color: BALLOON_COLORS[Math.floor(Math.random() * BALLOON_COLORS.length)],
+    cool: 0, wobble: Math.random() * 6, respawn: 0, alive: true,
+  };
+}
+function startGame() {
+  audio();
+  game.state = "countdown"; game.countdown = 3.99; game.score = 0; game.hits = 0; game.time = 60;
+  game.balloons = [newBalloon(W * 0.35), newBalloon(W * 0.65)];
+  game.stars = []; game.popups = []; game.particles = [];
+}
+function burst(x, y, color, n = 24) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = (200 + Math.random() * 500) * S;
+    game.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, color });
+  }
+}
+function popup(x, y, text, color = "#fff", size = 70) { game.popups.push({ x, y, text, color, size, life: 1.2 }); }
+
+const HIT_WORDS = { head: ["HEAD BONK!", "NOGGIN!", "HEADER!"], hand: ["BOP!", "SMACK!", "NICE!"], foot: ["KICK!", "BOOT!", "FOOTIE!"] };
+const POINTS = { hand: 1, foot: 2, head: 3 }; // reward the harder body parts
+
+function update(dt) {
+  // particles & popups always animate
+  for (const p of game.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 900 * S * dt; p.life -= dt * 1.2; }
+  game.particles = game.particles.filter(p => p.life > 0);
+  for (const p of game.popups) { p.y -= 80 * S * dt; p.life -= dt; }
+  game.popups = game.popups.filter(p => p.life > 0);
+
+  // "raise both hands" to start, so nobody has to run to the keyboard
+  if (game.state === "menu" || game.state === "over") {
+    const handsUp = players.some(pl => pl.raw[15].y < pl.raw[0].y && pl.raw[16].y < pl.raw[0].y);
+    game.raiseTimer = handsUp ? game.raiseTimer + dt : Math.max(0, game.raiseTimer - dt * 2);
+    if (game.raiseTimer > 1.2) { game.raiseTimer = 0; startGame(); }
+    return;
+  }
+  if (game.state === "countdown") {
+    const before = Math.ceil(game.countdown);
+    game.countdown -= dt;
+    if (Math.ceil(game.countdown) !== before) sfx.tick();
+    if (game.countdown <= 0) game.state = "play";
+    return;
+  }
+
+  // play
+  game.time -= dt;
+  if (game.time <= 0) {
+    game.state = "over"; game.best = Math.max(game.best, game.score); sfx.fanfare();
+    for (let i = 0; i < 8; i++) burst(Math.random() * W, Math.random() * H * 0.6, BALLOON_COLORS[i], 30);
+    return;
+  }
+  // more balloons as they get better (max 4)
+  const want = Math.min(4, 2 + Math.floor(game.hits / 15));
+  if (game.balloons.length < want) game.balloons.push(newBalloon());
+
+  // bonus star appears now and then: touch it with anything
+  if (Math.random() < dt / 8 && game.stars.length === 0) {
+    game.stars.push({ x: W * (0.15 + Math.random() * 0.7), y: H * (0.15 + Math.random() * 0.35), life: 6, t: 0 });
+  }
+  for (const st of game.stars) {
+    st.life -= dt; st.t += dt;
+    for (const pl of players) for (const p of pl.pts) {
+      if (p.vis && Math.hypot(p.x - st.x, p.y - st.y) < p.r + 60 * S && st.life > 0) {
+        st.life = 0; game.score += 5; sfx.star(); burst(st.x, st.y, "#ffd43b", 40); popup(st.x, st.y, "+5 STAR!", "#ffd43b", 90);
+      }
+    }
+  }
+  game.stars = game.stars.filter(s => s.life > 0);
+
+  const G = 260 * S; // floaty balloon gravity
+  for (const b of game.balloons) {
+    if (!b.alive) {
+      b.respawn -= dt;
+      if (b.respawn <= 0) Object.assign(b, newBalloon());
+      continue;
+    }
+    b.vy += G * dt;
+    b.vx *= 1 - 0.6 * dt; b.vy *= 1 - 0.3 * dt; // air drag
+    b.vy = Math.min(b.vy, 420 * S);              // slow falling speed, good for little kids
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    b.cool -= dt; b.wobble += dt * 3;
+    if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
+    if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
+    if (b.y < b.r && b.vy < 0) { b.y = b.r; b.vy *= -0.5; }
+
+    // hit by a body part?
+    if (b.cool <= 0) {
+      outer: for (const pl of players) for (const p of pl.pts) {
+        if (!p.vis) continue;
+        const dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy);
+        if (d < b.r + p.r) {
+          const nx = dx / (d || 1);
+          b.vy = -Math.max(750 * S, Math.min(1300 * S, -p.vy * 0.6 + 750 * S));
+          b.vx = nx * 350 * S + p.vx * 0.25;
+          b.cool = 0.35;
+          game.score += POINTS[p.kind]; game.hits++;
+          sfx.bop(p.kind);
+          burst(p.x, p.y, COLORS[p.kind], 10);
+          const words = HIT_WORDS[p.kind];
+          popup(b.x, b.y - b.r, `${words[Math.floor(Math.random() * words.length)]} +${POINTS[p.kind]}`, COLORS[p.kind]);
+          break outer;
+        }
+      }
+    }
+    // hit the floor -> pop, comes back soon (no game over: it's for little kids)
+    if (b.y > H - b.r * 0.6) {
+      b.alive = false; b.respawn = 1.2; sfx.pop(); burst(b.x, H - 40 * S, b.color, 30);
+      popup(b.x, H - 150 * S, "POP!", "#fff", 60);
+    }
+  }
+}
+
+// ---------- drawing ----------
+function drawBalloon(b) {
+  const sway = Math.sin(b.wobble) * 4 * S;
+  ctx.save(); ctx.translate(b.x + sway, b.y);
+  // string
+  ctx.strokeStyle = "rgba(255,255,255,.8)"; ctx.lineWidth = 3 * S; ctx.beginPath();
+  ctx.moveTo(0, b.r * 1.1);
+  ctx.bezierCurveTo(15 * S, b.r * 1.5, -15 * S, b.r * 1.8, 0, b.r * 2.2); ctx.stroke();
+  // body
+  ctx.fillStyle = b.color; ctx.beginPath(); ctx.ellipse(0, 0, b.r * 0.9, b.r * 1.08, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-12 * S, b.r * 1.05); ctx.lineTo(12 * S, b.r * 1.05); ctx.lineTo(0, b.r * 1.15); ctx.fill();
+  // shine + face
+  ctx.fillStyle = "rgba(255,255,255,.45)"; ctx.beginPath(); ctx.ellipse(-b.r * 0.35, -b.r * 0.45, b.r * 0.15, b.r * 0.28, -0.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#222";
+  ctx.beginPath(); ctx.arc(-b.r * 0.28, -b.r * 0.05, b.r * 0.09, 0, 7); ctx.arc(b.r * 0.28, -b.r * 0.05, b.r * 0.09, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 5 * S; ctx.beginPath(); ctx.arc(0, b.r * 0.15, b.r * 0.3, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
+  ctx.restore();
+}
+function drawStar(st) {
+  const s = 60 * S * (1 + Math.sin(st.t * 6) * 0.1);
+  ctx.save(); ctx.translate(st.x, st.y); ctx.rotate(st.t);
+  ctx.fillStyle = "#ffd43b"; ctx.shadowColor = "#ffd43b"; ctx.shadowBlur = 30 * S; ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const r = i % 2 ? s * 0.45 : s, a = (i / 10) * Math.PI * 2 - Math.PI / 2; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+  ctx.fill(); ctx.restore();
+}
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+function drawPlayers() {
+  for (const pl of players) {
+    ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 8 * S; ctx.lineCap = "round";
+    for (const [a, b] of BONES) { ctx.beginPath(); ctx.moveTo(pl.raw[a].x, pl.raw[a].y); ctx.lineTo(pl.raw[b].x, pl.raw[b].y); ctx.stroke(); }
+    for (const p of pl.pts) {
+      if (!p.vis) continue;
+      ctx.strokeStyle = COLORS[p.kind]; ctx.lineWidth = 7 * S; ctx.globalAlpha = 0.85;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 0.8, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+  }
+}
+function text(t, x, y, size, color = "#fff", align = "center") {
+  ctx.font = `bold ${size * S}px "Arial Rounded MT Bold", "Trebuchet MS", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.lineWidth = size * S * 0.14; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.strokeText(t, x, y);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+
+function draw() {
+  // mirrored, dimmed camera so kids see themselves
+  ctx.fillStyle = "#10163a"; ctx.fillRect(0, 0, W, H);
+  if (video.readyState >= 2) {
+    const r = videoRect();
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.globalAlpha = 0.55; ctx.drawImage(video, r.dx, r.dy, r.dw, r.dh); ctx.restore(); ctx.globalAlpha = 1;
+  }
+  // floor
+  const grd = ctx.createLinearGradient(0, H - 60 * S, 0, H); grd.addColorStop(0, "rgba(255,80,80,0)"); grd.addColorStop(1, "rgba(255,80,80,.6)");
+  ctx.fillStyle = grd; ctx.fillRect(0, H - 60 * S, W, 60 * S);
+
+  drawPlayers();
+  for (const st of game.stars) drawStar(st);
+  for (const b of game.balloons) if (b.alive) drawBalloon(b);
+  for (const p of game.particles) { ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, 12 * S, 12 * S); }
+  ctx.globalAlpha = 1;
+  for (const p of game.popups) { ctx.globalAlpha = Math.min(1, p.life * 2); text(p.text, p.x, p.y, p.size, p.color); }
+  ctx.globalAlpha = 1;
+
+  if (game.state === "play" || game.state === "countdown") {
+    text(`⭐ ${game.score}`, 40 * S, 70 * S, 80, "#ffd43b", "left");
+    text(`⏱ ${Math.max(0, Math.ceil(game.time))}`, W - 40 * S, 70 * S, 80, "#fff", "right");
+  }
+  if (game.state === "countdown") text(Math.ceil(game.countdown) > 3 ? "Ready?" : String(Math.ceil(game.countdown)), W / 2, H / 2, 260, "#fff");
+
+  if (game.state === "menu" || game.state === "over") {
+    ctx.fillStyle = "rgba(16,22,58,.55)"; ctx.fillRect(0, 0, W, H);
+    if (game.state === "menu") {
+      text("🎈 BALLOON BOP 🎈", W / 2, H * 0.22, 150, "#ff8787");
+      text("Keep the balloons up! Don't let them touch the floor!", W / 2, H * 0.36, 55);
+      text("✋ Hands = 1   🦶 Feet & knees = 2   🙂 Head = 3", W / 2, H * 0.46, 55, "#ffe066");
+    } else {
+      text("🎉 GREAT JOB! 🎉", W / 2, H * 0.22, 150, "#ffd43b");
+      text(`You scored ${game.score} points!`, W / 2, H * 0.38, 90);
+      text(`Best today: ${game.best}`, W / 2, H * 0.48, 55, "#ffe066");
+    }
+    text("🙌 Raise BOTH hands over your head to play! 🙌", W / 2, H * 0.66, 70, "#8ce99a");
+    // progress ring for the hands-up gesture
+    if (game.raiseTimer > 0) {
+      ctx.strokeStyle = "#8ce99a"; ctx.lineWidth = 22 * S; ctx.beginPath();
+      ctx.arc(W / 2, H * 0.82, 70 * S, -Math.PI / 2, -Math.PI / 2 + (game.raiseTimer / 1.2) * Math.PI * 2); ctx.stroke();
+    }
+    if (!players.length && !status) text("Step back so the camera can see your whole body (head to feet)", W / 2, H * 0.92, 45, "#ffc9c9");
+  }
+  if (status) text(status, W / 2, H * 0.92, 45, "#ffc9c9");
+  if (!AC || AC.state !== "running") text("🔊 Click the screen once to turn on sound", W / 2, H * 0.97, 32, "#ffe066");
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  track(now, dt);
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener("keydown", e => {
+  audio();
+  if (e.key === "f" || e.key === "F") { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+  if (e.key === "m" || e.key === "M") musicOn = !musicOn;
+  if (e.key === " " && game.state !== "play") startGame();
+  if (e.key === "Escape") game.state = "menu";
+  if (e.key === "h" || e.key === "H") location.href = "index.html";
+});
+addEventListener("pointerdown", audio); // browsers need one click/key before sound can play
+</script>
+</body>
+</html>

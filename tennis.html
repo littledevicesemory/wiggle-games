@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Tennis</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; image-rendering: pixelated; }
+  video { display: none; }
+  #help { position: fixed; bottom: 6px; right: 10px; font: 12px monospace; color: #fff; opacity: .45; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="help">F = fullscreen · M = music · Enter = start · H = game menu · no camera? ←/→ move, Space swing, ↑+Space smash</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ===== retro screen: everything is drawn at 320x180 and scaled up with chunky pixels =====
+const RW = 320, RH = 180;
+const screen = document.getElementById("c"), sctx = screen.getContext("2d");
+const buf = document.createElement("canvas"); buf.width = RW; buf.height = RH;
+const ctx = buf.getContext("2d");
+const video = document.getElementById("cam");
+function resize() { screen.width = innerWidth * devicePixelRatio; screen.height = innerHeight * devicePixelRatio; }
+addEventListener("resize", resize); resize();
+const FONT = '"Press Start 2P", monospace';
+
+let status = "LOADING TRACKER...";
+let landmarker = null;
+(async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream; await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task", delegate: "GPU" },
+      runningMode: "VIDEO", numPoses: 2, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    status = "";
+  } catch (e) { status = "CAMERA ERROR: " + e.message; console.error(e); }
+})();
+
+// ===== 8-bit sound =====
+let AC = null, master, musicGain, musicOn = true;
+function audio() {
+  if (!AC) {
+    AC = new AudioContext();
+    master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
+    musicGain = AC.createGain(); musicGain.gain.value = 0.22; musicGain.connect(master);
+    startMusic();
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function blip(f, dur, type = "square", vol = 0.3, slide = null, when = 0, dest = master) {
+  if (!AC) return;
+  const t = AC.currentTime + when, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (slide) o.frequency.linearRampToValueAtTime(slide, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.setValueAtTime(vol, t + dur * 0.7); g.gain.linearRampToValueAtTime(0, t + dur);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.02);
+}
+function crunch(dur, vol = 0.3, when = 0, dest = master) {
+  if (!AC) return;
+  const t = AC.currentTime + when, n = Math.floor(AC.sampleRate * dur), b = AC.createBuffer(1, n, AC.sampleRate), d = b.getChannelData(0);
+  let v = 0; for (let i = 0; i < n; i++) { if (i % 40 === 0) v = Math.random() * 2 - 1; d[i] = v * (1 - i / n); } // gritty NES-style noise
+  const s = AC.createBufferSource(), g = AC.createGain(); s.buffer = b; g.gain.value = vol; s.connect(g); g.connect(dest); s.start(t);
+}
+const sfx = {
+  hit: () => { blip(880, 0.05, "square", 0.3); blip(1320, 0.06, "square", 0.25, null, 0.04); },
+  smash: () => { blip(1760, 0.04, "square", 0.3); crunch(0.2, 0.35); blip(440, 0.25, "square", 0.25, 1760, 0.03); },
+  bounce: () => blip(330, 0.05, "triangle", 0.5),
+  swing: () => crunch(0.06, 0.12),
+  point: () => [523, 659, 784, 1047].forEach((f, i) => blip(f, 0.09, "square", 0.22, null, i * 0.08)),
+  miss: () => [392, 330, 262].forEach((f, i) => blip(f, 0.14, "square", 0.2, null, i * 0.13)),
+  win: () => [523, 523, 523, 659, 784, 659, 784, 1047].forEach((f, i) => blip(f, i === 7 ? 0.5 : 0.12, "square", 0.22, null, i * 0.13)),
+  select: () => blip(1047, 0.06, "square", 0.2),
+};
+function startMusic() { // original chiptune loop: square lead, triangle bass, noise hats
+  const step = 60 / 150 / 2;
+  const lead = [659, 0, 784, 659, 523, 0, 587, 659, 698, 0, 659, 587, 523, 0, 0, 0, 587, 0, 698, 587, 494, 0, 523, 587, 659, 0, 587, 523, 392, 0, 0, 0];
+  const bass = [131, 131, 196, 131, 175, 175, 196, 196];
+  let n = 0, next = AC.currentTime + 0.1;
+  setInterval(() => {
+    while (next < AC.currentTime + 0.3) {
+      if (musicOn) {
+        const w = next - AC.currentTime;
+        const l = lead[n % 32]; if (l) blip(l, step * 0.85, "square", 0.12, null, w, musicGain);
+        if (n % 2 === 0) blip(bass[(n / 2) % 8], step * 1.7, "triangle", 0.5, null, w, musicGain);
+        if (n % 2 === 1) crunch(0.03, 0.08, w, musicGain);
+      }
+      next += step; n++;
+    }
+  }, 50);
+}
+
+// ===== body tracking =====
+// move: step left/right in the room. swing: swing your arm fast. reach up high while swinging = SMASH!
+let poses = [], ctrl = [];
+const tk = [];
+let lastVideoTime = -1;
+function track(now, dt) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  poses = (res.landmarks || []).map(l => l.map(p => ({ x: 1 - p.x, y: p.y, v: p.visibility ?? 1 }))).sort((a, b) => a[0].x - b[0].x);
+  ctrl = poses.map((p, i) => {
+    const t = tk[i] ||= { w: [null, null] };
+    const sw = Math.max(0.02, Math.hypot(p[11].x - p[12].x, p[11].y - p[12].y));
+    let swing = false, smash = false;
+    [15, 16].forEach((idx, h) => {
+      const w = p[idx], prev = t.w[h];
+      if (prev && dt > 0 && w.v > 0.4) {
+        const spd = Math.hypot(w.x - prev.x, (w.y - prev.y) * 0.5625) / sw / dt;
+        if (spd > 4.5) { swing = true; if (w.y < p[0].y) smash = true; }
+      }
+      t.w[h] = { x: w.x, y: w.y };
+    });
+    const cx = (p[11].x + p[12].x + p[23].x + p[24].x) / 4;
+    return { cx, swing, smash, handsUp: p[15].y < p[0].y && p[16].y < p[0].y };
+  });
+}
+
+// ===== game =====
+const KID_COLORS = [["#e83c3c", "#8c1c1c"], ["#3c7ce8", "#1c3c8c"]];
+const WIN_SCORE = 5;
+const game = { state: "title", kids: [], bots: [], ball: null, score: [0, 0], rally: 0, best: 0, msg: "", msgT: 0, wait: 0, raise: 0, crowd: 0, t: 0, server: 0, flash: 0 };
+const keys = {};
+
+function newMatch() {
+  audio();
+  const n = Math.max(1, Math.min(2, poses.length || 1));
+  game.kids = Array.from({ length: n }, (_, i) => ({ i, x: n === 1 ? 0 : (i ? 0.5 : -0.5), tx: 0, swingT: 0, anim: 0, smash: false }));
+  game.bots = Array.from({ length: n }, (_, i) => ({ x: n === 1 ? 0 : (i ? 0.5 : -0.5), anim: 0 }));
+  game.kids.forEach(k => k.tx = k.x);
+  Object.assign(game, { state: "serve", score: [0, 0], rally: 0, wait: 2, msg: "READY?", msgT: 2, ball: null });
+}
+function shoot(fromY, toY, x0, x1, T, smash = false) {
+  game.ball = { x0, y0: fromY, x1, y1: toY, T, u: 0, dir: toY > fromY ? 1 : -1, smash, bounced: false, botMiss: null };
+}
+function cpuMissChance() {
+  const behind = game.score[1] - game.score[0]; // robots ahead -> they get sloppier
+  return Math.max(0.12, Math.min(0.7, 0.2 + behind * 0.15 + game.rally * 0.02));
+}
+function point(kidsWon) {
+  game.score[kidsWon ? 0 : 1]++;
+  game.best = Math.max(game.best, game.rally);
+  game.ball = null; game.wait = 2; game.state = "serve";
+  if (kidsWon) { sfx.point(); game.crowd = 1.5; game.msg = ["NICE SHOT!", "GREAT!", "AWESOME!", "ACE!"][Math.floor(Math.random() * 4)]; }
+  else { sfx.miss(); game.msg = "OOPS! NEXT ONE!"; }
+  game.msgT = 1.8; game.rally = 0;
+  if (game.score[0] >= WIN_SCORE || game.score[1] >= WIN_SCORE) {
+    game.state = "over"; game.wait = 0; game.msgT = 0; sfx.win(); game.crowd = 4;
+  }
+}
+
+function update(dt) {
+  game.t += dt; game.crowd = Math.max(0, game.crowd - dt); game.msgT = Math.max(0, game.msgT - dt); game.flash = Math.max(0, game.flash - dt);
+
+  if (game.state === "title" || game.state === "over") {
+    const up = ctrl.some(c => c.handsUp);
+    game.raise = up ? game.raise + dt : Math.max(0, game.raise - dt * 2);
+    if (game.raise > 1.2) { game.raise = 0; newMatch(); }
+    return;
+  }
+
+  // kids follow their players in the room
+  const n = game.kids.length;
+  game.kids.forEach((k, i) => {
+    let c = null;
+    if (ctrl.length) c = n === 1 ? ctrl[0] : ctrl.length >= 2 ? ctrl[i] : ((ctrl[0].cx < 0.5) === (i === 0) ? ctrl[0] : null);
+    if (c) {
+      let x = (c.cx - 0.5) * 3.2; // small steps cover the whole court
+      if (n === 2) x = i === 0 ? Math.max(-1.05, Math.min(-0.05, x)) : Math.max(0.05, Math.min(1.05, x));
+      k.tx = Math.max(-1.05, Math.min(1.05, x));
+      if (c.swing && k.swingT <= 0) { k.swingT = 0.4; k.anim = 0.3; k.smash = c.smash; sfx.swing(); }
+    }
+    if (i === 0) { // keyboard
+      if (keys.ArrowLeft) k.tx -= 2.2 * dt; if (keys.ArrowRight) k.tx += 2.2 * dt;
+      k.tx = Math.max(-1.05, Math.min(1.05, k.tx));
+      if (keys[" "] && k.swingT <= 0) { k.swingT = 0.4; k.anim = 0.3; k.smash = !!keys.ArrowUp; sfx.swing(); }
+    }
+    k.x += (k.tx - k.x) * Math.min(1, dt * 10);
+    k.swingT -= dt; k.anim = Math.max(0, k.anim - dt);
+  });
+  for (const b of game.bots) b.anim = Math.max(0, b.anim - dt);
+
+  if (game.state === "serve") {
+    game.wait -= dt;
+    if (game.wait <= 0) {
+      game.state = "rally";
+      const bot = game.bots[Math.floor(Math.random() * game.bots.length)]; bot.anim = 0.3;
+      shoot(1, 0, bot.x, (Math.random() * 1.4 - 0.7), 2.6);
+      sfx.hit();
+    }
+    return;
+  }
+
+  // ---- rally ----
+  const b = game.ball; if (!b) return;
+  const prevU = b.u;
+  b.u += dt / b.T;
+  if (prevU < 0.6 && b.u >= 0.6) sfx.bounce();
+  // robots chase the ball
+  if (b.dir === 1) for (const [j, bot] of game.bots.entries()) {
+    const mine = game.bots.length === 1 || (j === 0) === (b.x1 < 0);
+    const goal = mine ? b.x1 : (j === 0 ? -0.5 : 0.5); // the other robot goes back to its spot
+    bot.x += Math.sign(goal - bot.x) * Math.min(Math.abs(goal - bot.x), 1.4 * dt);
+    if (game.bots.length === 2) bot.x = j === 0 ? Math.min(-0.1, bot.x) : Math.max(0.1, bot.x);
+  }
+  if (b.dir === -1) {
+    // kids' turn: a swing near the ball sends it back
+    if (b.u > 0.78 && b.u < 1.3) {
+      for (const k of game.kids) {
+        if (k.swingT > 0 && Math.abs(bx(b) - k.x) < 0.5) {
+          k.swingT = 0; game.rally++;
+          const smash = k.smash;
+          const T = smash ? 1.0 : Math.max(1.2, 2.0 - game.rally * 0.05);
+          shoot(0, 1, bx(b), Math.random() * 1.6 - 0.8, T, smash);
+          game.ball.botMiss = Math.random() < (smash ? 0.65 : cpuMissChance());
+          if (smash) { sfx.smash(); game.flash = 0.25; game.msg = "SMASH!"; game.msgT = 1; } else sfx.hit();
+          return;
+        }
+      }
+    }
+    if (b.u > 1.45) point(false);
+  } else {
+    if (b.u >= 1 && !b.botMiss) {
+      const bot = game.bots.reduce((a, c) => Math.abs(c.x - bx(b)) < Math.abs(a.x - bx(b)) ? c : a);
+      bot.anim = 0.3; sfx.hit();
+      shoot(1, 0, bx(b), Math.random() * 1.6 - 0.8, Math.max(1.7, 2.6 - game.rally * 0.05));
+    } else if (b.u > 1.4) point(true);
+  }
+}
+const bx = b => b.x0 + (b.x1 - b.x0) * b.u;
+const by = b => b.y0 + (b.y1 - b.y0) * b.u;
+function bz(b) { // height above the court: one bounce at 60% of the way
+  const u = b.u, hi = b.smash ? 0.25 : 0.6;
+  if (u < 0.6) { const v = u / 0.6; return 4 * hi * v * (1 - v) + 0.35 * (1 - v); }
+  const v = (u - 0.6) / 0.8; return Math.max(0, 4 * 0.4 * v * (1 - v));
+}
+
+// ===== drawing (pixel art) =====
+const FAR = 50, NEAR = 160;          // court rows on screen
+const hw = sy => 72 + (sy - FAR) / (NEAR - FAR) * 66; // court half width at a screen row
+const toSY = cy => NEAR - cy * (NEAR - FAR);           // court y (0 = kids' baseline, 1 = robots') -> screen row
+function P(cx, cy) { const sy = toSY(cy); return { x: 160 + cx * hw(sy) * 0.95, y: sy, s: hw(sy) / 138 }; }
+function rect(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), Math.max(1, Math.round(w)), Math.max(1, Math.round(h))); }
+function text(t, x, y, c = "#fff", size = 8, align = "center") {
+  ctx.font = `${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = "top";
+  ctx.fillStyle = "#000"; ctx.fillText(t, x + 1, y + 1); ctx.fillStyle = c; ctx.fillText(t, x, y);
+}
+function drawCourt() {
+  rect(0, 0, RW, RH, "#2c8c3c");
+  // stands + pixel crowd
+  rect(0, 0, RW, 40, "#5c3c8c");
+  const cols = ["#f8b888", "#e89858", "#a86838", "#f8d8b8"], shirts = ["#e83c3c", "#3c7ce8", "#f8d838", "#38c858", "#f878f8", "#fff"];
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 40; c++) {
+    const x = c * 8 + (r % 2) * 4, jump = game.crowd > 0 && ((c + r + Math.floor(game.t * 8)) % 3 === 0) ? -2 : 0;
+    rect(x + 2, 4 + r * 9 + jump, 4, 3, cols[(c * 7 + r) % 4]);
+    rect(x + 1, 7 + r * 9 + jump, 6, 3, shirts[(c * 3 + r * 5) % 6]);
+  }
+  rect(0, 40, RW, 3, "#fff");
+  // court surface (trapezoid, drawn row by row)
+  for (let y = FAR; y <= NEAR; y++) { const w = hw(y); rect(160 - w - 6, y, (w + 6) * 2, 1, "#3878c8"); rect(160 - w, y, w * 2, 1, "#4888d8"); }
+  // lines
+  for (let y = FAR; y <= NEAR; y++) {
+    const w = hw(y);
+    rect(160 - w, y, 1, 1, "#fff"); rect(160 + w - 1, y, 1, 1, "#fff");
+    rect(160 - w * 0.75, y, 1, 1, "#fff"); rect(160 + w * 0.75, y, 1, 1, "#fff");
+    if (y > toSY(0.75) && y < toSY(0.25)) rect(160, y, 1, 1, "#fff");
+  }
+  for (const cy of [0, 1, 0.25, 0.75]) { const sy = toSY(cy), w = hw(sy) * (cy === 0.25 || cy === 0.75 ? 0.75 : 1); rect(160 - w, sy, w * 2, 1, "#fff"); }
+}
+function drawNet() {
+  const sy = toSY(0.5), w = hw(sy) + 6;
+  rect(160 - w, sy - 10, 2, 11, "#ddd"); rect(160 + w - 2, sy - 10, 2, 11, "#ddd");
+  for (let y = 0; y < 9; y++) for (let x = -w + 2; x < w - 2; x++) if ((x + y) % 3 === 0) rect(160 + x, sy - 9 + y, 1, 1, "rgba(20,20,20,.8)");
+  rect(160 - w, sy - 10, w * 2, 2, "#fff");
+}
+// original little pixel players (kids) and robots
+function drawKid(k) {
+  const p = P(k.x, -0.03), s = 1.3;
+  const [shirt, dark] = KID_COLORS[k.i];
+  const X = p.x, Y = p.y;
+  rect(X - 7 * s, Y - 1, 14 * s, 2, "rgba(0,0,0,.3)");
+  rect(X - 4 * s, Y - 6 * s, 3 * s, 6 * s, "#283048"); rect(X + 1 * s, Y - 6 * s, 3 * s, 6 * s, "#283048"); // legs
+  rect(X - 5 * s, Y - 14 * s, 10 * s, 8 * s, shirt); rect(X - 5 * s, Y - 8 * s, 10 * s, 2 * s, dark);   // body
+  rect(X - 4 * s, Y - 21 * s, 8 * s, 7 * s, "#f8b888");                                                 // head
+  rect(X - 4 * s, Y - 22 * s, 8 * s, 3 * s, k.i ? "#f8d838" : "#683818");                               // hair
+  rect(X - 2 * s, Y - 18 * s, 1 * s, 1 * s, "#000"); rect(X + 1 * s, Y - 18 * s, 1 * s, 1 * s, "#000");
+  // racket: swings across when hitting
+  const a = k.anim > 0 ? -1.2 + (1 - k.anim / 0.3) * 2.6 : -0.5;
+  const rx = X + 6 * s + Math.cos(a) * 9 * s, ry = Y - 12 * s + Math.sin(a) * 9 * s;
+  ctx.strokeStyle = "#a86838"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(X + 5 * s, Y - 11 * s); ctx.lineTo(rx, ry); ctx.stroke();
+  rect(rx - 3 * s, ry - 4 * s, 6 * s, 7 * s, "#fff"); rect(rx - 2 * s, ry - 3 * s, 4 * s, 5 * s, shirt);
+  text(`P${k.i + 1}`, X, Y - 33 * s, k.i ? "#a8d0ff" : "#ffa8a8", 8);
+}
+function drawBot(b) {
+  const p = P(b.x, 1.04), s = 0.75, X = p.x, Y = p.y;
+  rect(X - 6 * s, Y - 1, 12 * s, 2, "rgba(0,0,0,.3)");
+  rect(X - 4 * s, Y - 6 * s, 3 * s, 6 * s, "#606060"); rect(X + 1 * s, Y - 6 * s, 3 * s, 6 * s, "#606060");
+  rect(X - 6 * s, Y - 15 * s, 12 * s, 9 * s, "#a8a8a8"); rect(X - 2 * s, Y - 12 * s, 4 * s, 3 * s, "#e83c3c");
+  rect(X - 5 * s, Y - 23 * s, 10 * s, 8 * s, "#c8c8c8"); rect(X - 3 * s, Y - 20 * s, 2 * s, 2 * s, "#38e8f8"); rect(X + 1 * s, Y - 20 * s, 2 * s, 2 * s, "#38e8f8");
+  rect(X - 1 * s, Y - 27 * s, 2 * s, 4 * s, "#888"); rect(X - 2 * s, Y - 29 * s, 4 * s, 2 * s, (Math.floor(game.t * 4) % 2) ? "#f8d838" : "#e83c3c");
+  const a = b.anim > 0 ? 1.2 - (1 - b.anim / 0.3) * 2.6 : 0.5;
+  const rx = X - 7 * s + Math.cos(a + Math.PI) * 8 * s, ry = Y - 11 * s + Math.sin(a + Math.PI) * 8 * s;
+  rect(rx - 3 * s, ry - 3 * s, 6 * s, 6 * s, "#fff");
+}
+function drawBall() {
+  const b = game.ball; if (!b) return;
+  const p = P(bx(b), by(b)), z = bz(b) * 45 * p.s;
+  rect(p.x - 2, p.y - 1, 4, 2, "rgba(0,0,0,.45)");
+  const r = Math.max(2, Math.round(3 * p.s + 1));
+  rect(p.x - r / 2, p.y - z - r, r, r, b.smash ? "#f8d838" : "#e8f858");
+  if (b.smash) rect(p.x - r / 2 - 1, p.y - z - r + 1, 1, r - 2, "#fff");
+}
+function drawCam() { // pixelated mirror view in the corner
+  if (video.readyState < 2) return;
+  ctx.save(); ctx.translate(RW - 4, 46); ctx.scale(-1, 1);
+  ctx.drawImage(video, 0, 0, 56, 32); ctx.restore();
+  rect(RW - 61, 45, 58, 1, "#fff"); rect(RW - 61, 78, 58, 1, "#fff"); rect(RW - 61, 45, 1, 34, "#fff"); rect(RW - 4, 45, 1, 34, "#fff");
+}
+function draw() {
+  drawCourt();
+  for (const b of game.bots) drawBot(b);
+  drawNet();
+  if (game.ball && game.ball.dir === 1 && by(game.ball) > 0.5) drawBall();
+  for (const k of game.kids) drawKid(k);
+  if (game.ball && !(game.ball.dir === 1 && by(game.ball) > 0.5)) drawBall();
+  drawCam();
+  if (game.flash > 0) { ctx.fillStyle = `rgba(255,255,255,${game.flash * 2})`; ctx.fillRect(0, 0, RW, RH); }
+
+  if (game.state === "serve" || game.state === "rally") {
+    rect(4, 44, 92, 30, "rgba(0,0,0,.6)");
+    text(`KIDS ${game.score[0]}`, 8, 48, "#f8d838", 8, "left");
+    text(`BOTS ${game.score[1]}`, 8, 60, "#c8c8c8", 8, "left");
+    if (game.rally > 1) text(`RALLY ${game.rally}`, 160, 166, "#fff", 8);
+  }
+  if (game.msgT > 0) text(game.msg, 160, 84, "#f8d838", 16);
+
+  if (game.state === "title" || game.state === "over") {
+    ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(0, 0, RW, RH);
+    if (game.state === "title") {
+      text("PIXEL TENNIS", 160, 26, "#f8d838", 16);
+      text("KIDS VS ROBOTS", 160, 50, "#fff", 8);
+      text("STEP LEFT & RIGHT TO MOVE", 160, 74, "#78d8f8", 8);
+      text("SWING YOUR ARM TO HIT", 160, 88, "#78d8f8", 8);
+      text("SWING UP HIGH = SMASH!", 160, 102, "#f87858", 8);
+      text(`FIRST TO ${WIN_SCORE} POINTS WINS`, 160, 116, "#fff", 8);
+    } else {
+      const won = game.score[0] > game.score[1];
+      text(won ? "YOU WIN!" : "BOTS WIN!", 160, 30, won ? "#f8d838" : "#c8c8c8", 16);
+      text(`KIDS ${game.score[0]}  -  ${game.score[1]} BOTS`, 160, 60, "#fff", 8);
+      text(`LONGEST RALLY: ${game.best}`, 160, 78, "#78d8f8", 8);
+      if (!won) text("SO CLOSE! REMATCH?", 160, 96, "#f87858", 8);
+    }
+    if (Math.floor(game.t * 2) % 2 === 0) text("RAISE BOTH HANDS TO PLAY", 160, 140, "#38e858", 8);
+    if (game.raise > 0) rect(110, 156, 100 * Math.min(1, game.raise / 1.2), 6, "#38e858");
+    if (!poses.length && !status) text("STAND BACK SO THE CAMERA SEES YOU", 160, 168, "#f8a8a8", 6);
+  }
+  if (!AC || AC.state !== "running") text("CLICK ONCE FOR SOUND", 160, 4, "#f8d838", 6);
+  if (status) text(status, 160, 170, "#f8a8a8", 6);
+
+  // scale the tiny screen up, keeping 16:9 with chunky pixels
+  sctx.imageSmoothingEnabled = false;
+  sctx.fillStyle = "#000"; sctx.fillRect(0, 0, screen.width, screen.height);
+  const sc = Math.min(screen.width / RW, screen.height / RH), w = RW * sc, h = RH * sc;
+  sctx.drawImage(buf, (screen.width - w) / 2, (screen.height - h) / 2, w, h);
+}
+
+addEventListener("keydown", e => {
+  keys[e.key] = true; audio();
+  if (e.key === " ") e.preventDefault();
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === "m" || e.key === "M") musicOn = !musicOn;
+  if (e.key === "h" || e.key === "H") location.href = "index.html";
+  if (e.key === "Enter" && (game.state === "title" || game.state === "over")) { sfx.select(); newMatch(); }
+});
+addEventListener("keyup", e => { keys[e.key] = false; });
+addEventListener("pointerdown", audio);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  track(now, dt); update(dt); draw();
+  requestAnimationFrame(frame);
+}
+document.fonts.load(`8px ${FONT}`).finally(() => requestAnimationFrame(frame));
+</script>
+</body>
+</html>

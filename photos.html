@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo Album</title>
+<style>
+  :root { --bg: #0b1030; --card: #fff; --ink: #1b1b1b; --accent: #ffd43b; --muted: rgba(255,255,255,.65); }
+  * { box-sizing: border-box; }
+  html { background: radial-gradient(circle at 50% 0%, #2b3a8c, #0b1030) fixed; min-height: 100%; }
+  body { margin: 0; color: #fff; font-family: "Arial Rounded MT Bold", "Trebuchet MS", sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 20px 24px 8px; }
+  h1 { margin: 0 auto 0 0; font-size: clamp(28px, 4vw, 52px); color: var(--accent); }
+  button, a.btn { font: inherit; font-size: 18px; padding: 10px 18px; border: 0; border-radius: 14px; cursor: pointer; text-decoration: none;
+    background: #fff; color: #1b1b1b; box-shadow: 0 4px 0 rgba(0,0,0,.35); }
+  button.primary { background: var(--accent); color: #3b2a00; }
+  button.danger { background: #ffc9c9; color: #7a1010; }
+  .note { padding: 0 24px 12px; color: var(--muted); font-size: 15px; }
+  h2 { padding: 0 24px; margin: 18px 0 8px; font-size: 22px; color: #ffe066; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 22px; padding: 4px 24px 30px; }
+  .pol { background: var(--card); color: var(--ink); padding: 10px 10px 8px; border-radius: 4px; box-shadow: 0 10px 24px rgba(0,0,0,.45); cursor: zoom-in; transition: transform .15s; }
+  .pol:nth-child(odd) { transform: rotate(-1.2deg); } .pol:nth-child(even) { transform: rotate(1deg); }
+  .pol:hover { transform: scale(1.03) rotate(0); }
+  .pol img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #ddd; }
+  .pol .cap { font-size: 14px; margin-top: 8px; line-height: 1.3; }
+  .pol .when { font-size: 12px; color: #777; margin-top: 2px; }
+  .empty { text-align: center; padding: 12vh 24px; font-size: 24px; color: var(--muted); }
+  #view { position: fixed; inset: 0; background: #000; display: none; align-items: center; justify-content: center; flex-direction: column; z-index: 10; }
+  #view img { max-width: 100vw; max-height: 86vh; object-fit: contain; }
+  #view .cap { font-size: clamp(18px, 2.4vw, 34px); padding: 12px 16px; text-align: center; }
+  #view .bar { position: fixed; top: 12px; right: 12px; display: flex; gap: 10px; }
+  #view.slideshow .bar, #view.slideshow .cap.hint { opacity: 0; transition: opacity .5s; }
+  #view.slideshow img { animation: drift 5s ease-in-out; }
+  @keyframes drift { from { transform: scale(1.0); } to { transform: scale(1.05); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>📷 Photo Album</h1>
+  <button class="primary" id="slides">▶ Slideshow</button>
+  <button id="saveAll">💾 Save all</button>
+  <button class="danger" id="delAll">🗑 Delete all</button>
+  <a class="btn" href="index.html">← Games</a>
+</header>
+<div class="note">Secret snapshots from Santa's Sleigh Race and Shootout Stars. They're stored only in this browser on this Mac, and nothing is uploaded. "Save" copies them to your Downloads folder.
+  Slideshow: press F for full screen, ←/→ to move, Esc to stop.</div>
+<div id="list"></div>
+
+<div id="view">
+  <div class="bar"><button id="vSave">💾 Save</button><button class="danger" id="vDel">🗑 Delete</button><button id="vClose">✕ Close</button></div>
+  <img id="vImg" alt="">
+  <div class="cap" id="vCap"></div>
+</div>
+
+<script>
+let photos = [], cur = -1, timer = null;
+function db() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("wiggle-photos", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("photos", { keyPath: "id", autoIncrement: true });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function load() {
+  const d = await db();
+  const all = await new Promise(res => { const q = d.transaction("photos").objectStore("photos").getAll(); q.onsuccess = () => res(q.result); });
+  photos.forEach(p => URL.revokeObjectURL(p.url));
+  photos = all.sort((a, b) => b.time - a.time).map(p => ({ ...p, url: URL.createObjectURL(p.blob) }));
+  render();
+}
+async function remove(ids) {
+  const d = await db(), tx = d.transaction("photos", "readwrite");
+  ids.forEach(id => tx.objectStore("photos").delete(id));
+  await new Promise(res => tx.oncomplete = res);
+  await load();
+}
+const fmtDay = t => new Date(t).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+const fmtTime = t => new Date(t).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+function render() {
+  const list = document.getElementById("list");
+  list.innerHTML = "";
+  if (!photos.length) { list.innerHTML = `<div class="empty">No photos yet 🎅<br><br>Play Santa's Sleigh Race or Shootout Stars and the camera will quietly take some!</div>`; return; }
+  let day = null, grid = null;
+  photos.forEach((p, i) => {
+    const d = fmtDay(p.time);
+    if (d !== day) { day = d; const h = document.createElement("h2"); h.textContent = d; list.appendChild(h); grid = document.createElement("div"); grid.className = "grid"; list.appendChild(grid); }
+    const el = document.createElement("div"); el.className = "pol";
+    const img = document.createElement("img"); img.src = p.url; img.loading = "lazy"; img.alt = p.caption || "";
+    const cap = document.createElement("div"); cap.className = "cap"; cap.textContent = p.caption || "";
+    const when = document.createElement("div"); when.className = "when"; when.textContent = `${fmtTime(p.time)} · ${p.game || ""}`;
+    el.append(img, cap, when); el.onclick = () => open(i, false); grid.appendChild(el);
+  });
+}
+function show() { const p = photos[cur]; if (!p) return close(); const v = document.getElementById("vImg"); v.style.animation = "none"; v.offsetHeight; v.style.animation = ""; v.src = p.url; document.getElementById("vCap").textContent = p.caption || ""; }
+function open(i, slideshow) {
+  if (!photos.length) return;
+  cur = i; const v = document.getElementById("view"); v.style.display = "flex"; v.classList.toggle("slideshow", slideshow); show();
+  clearInterval(timer); if (slideshow) { photos.reverse(); cur = 0; show(); timer = setInterval(() => { cur = (cur + 1) % photos.length; show(); }, 5000); }
+}
+function close() { clearInterval(timer); timer = null; document.getElementById("view").style.display = "none"; photos.sort((a, b) => b.time - a.time); }
+function save(list) {
+  list.forEach((p, i) => setTimeout(() => {
+    const a = document.createElement("a"); a.href = p.url;
+    a.download = `wiggle-games-${new Date(p.time).toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`;
+    document.body.appendChild(a); a.click(); a.remove();
+  }, i * 300));
+}
+document.getElementById("slides").onclick = () => open(0, true);
+document.getElementById("saveAll").onclick = () => save(photos);
+document.getElementById("delAll").onclick = () => { if (photos.length && confirm(`Delete all ${photos.length} photos from this browser? (Saved copies in Downloads are kept.)`)) remove(photos.map(p => p.id)); };
+document.getElementById("vClose").onclick = close;
+document.getElementById("vSave").onclick = () => save([photos[cur]]);
+document.getElementById("vDel").onclick = () => { const id = photos[cur].id; close(); remove([id]); };
+addEventListener("keydown", e => {
+  const open_ = document.getElementById("view").style.display === "flex";
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (!open_) return;
+  if (e.key === "Escape") close();
+  if (e.key === "ArrowRight") { cur = (cur + 1) % photos.length; show(); }
+  if (e.key === "ArrowLeft") { cur = (cur - 1 + photos.length) % photos.length; show(); }
+});
+load().catch(e => { document.getElementById("list").innerHTML = `<div class="empty">Couldn't open the album: ${e.message}</div>`; });
+</script>
+</body>
+</html>
