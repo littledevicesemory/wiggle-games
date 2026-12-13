@@ -4,7 +4,7 @@ Webcam games where kids use their whole body as the controller. No gloves, remot
 
 ## ⬇️ Download
 
-**[Download wiggle-games.zip](../../releases/latest/download/wiggle-games.zip)** (or click the green **Code** button → **Download ZIP**).
+**[Download wiggle-games.zip](https://github.com/littledevicesemory/wiggle-games/raw/main/wiggle-games.zip)** (or click the green **Code** button → **Download ZIP**).
 
 ## The games
 
